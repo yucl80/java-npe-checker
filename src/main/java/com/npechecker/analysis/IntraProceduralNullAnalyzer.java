@@ -1,11 +1,11 @@
 package com.npechecker.analysis;
 
-import com.npechecker.callgraph.CallGraphBuilder;
+import com.npechecker.callgraph.ClassRepository;
+import com.npechecker.diff.DiffMapper.ChangedMethodDetail;
 import com.npechecker.model.MethodSignature;
 import com.npechecker.model.MethodSignature.MethodContext;
 import com.npechecker.model.NullState;
 import com.npechecker.model.NullState.*;
-import org.apache.bcel.Const;
 import org.apache.bcel.classfile.ConstantDynamic;
 import org.apache.bcel.classfile.ExceptionTable;
 import org.apache.bcel.classfile.JavaClass;
@@ -21,7 +21,14 @@ import java.util.*;
 public class IntraProceduralNullAnalyzer {
 
     private static final String NULL_CHECK_PREDICATE_PREFIX = "null-check|";
+    private static final String MAP_KEY_PREDICATE_PREFIX = "map-key|";
+    private static final String OPTIONAL_PRESENT_PREDICATE_PREFIX = "optional-present|";
+    private static final String CONTRACT_PREDICATE_PREFIX = "contract-nonnull|";
+    private static final String INT_CONSTANT_PREFIX = "intconst:";
     private static final String INSTANCEOF_PREDICATE_PREFIX = "instanceof|";
+    private static final String NON_SHORT_CIRCUIT_PREFIX = "nonshort|";
+
+    public record LambdaBinding(MethodSignature implementation, List<StackSlot> captures) {}
 
     public record StackSlot(NullState state, Integer sourceLocalSlot, int size, String valueId) {
         public StackSlot(NullState state, Integer sourceLocalSlot) {
@@ -42,9 +49,16 @@ public class IntraProceduralNullAnalyzer {
         final Map<Integer, NullState> locals;
         final Map<Integer, String> localValueIds;
         final Map<String, NullState> valueFacts;
+        final Map<String, NullState> valueOrigins;
         final Map<String, String> phiAliases;
+        final         Map<String, String> valueNumberKeys;
+        final Map<String, Integer> fieldVersions;
+        final Set<String> contractNonNullFields;
+        final Map<String, LambdaBinding> lambdaBindings;
+        final Map<String, Set<Integer>> nullableTypeArguments;
         boolean exceptionPath;
         boolean switchDefaultPath;
+        boolean nonShortCircuit;
 
         FrameState(List<StackSlot> stack, Map<Integer, NullState> locals) {
             this(stack, locals, new HashMap<>(), new HashMap<>(), new HashMap<>(), false, false);
@@ -73,6 +87,114 @@ public class IntraProceduralNullAnalyzer {
                    Map<String, String> phiAliases,
                    boolean exceptionPath,
                    boolean switchDefaultPath) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, new HashMap<>());
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, valueOrigins, new HashMap<>(), false);
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins,
+                   Map<String, String> valueNumberKeys) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, valueOrigins, valueNumberKeys, false);
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins,
+                   Map<String, String> valueNumberKeys,
+                   boolean nonShortCircuit) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, valueOrigins, valueNumberKeys, nonShortCircuit, new HashMap<>());
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins,
+                   Map<String, String> valueNumberKeys,
+                   boolean nonShortCircuit,
+                   Map<String, Integer> fieldVersions) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, valueOrigins, valueNumberKeys, nonShortCircuit,
+                    fieldVersions, new HashSet<>());
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins,
+                   Map<String, String> valueNumberKeys,
+                   boolean nonShortCircuit,
+                   Map<String, Integer> fieldVersions,
+                   Set<String> contractNonNullFields) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, valueOrigins, valueNumberKeys, nonShortCircuit,
+                    fieldVersions, contractNonNullFields, new HashMap<>());
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins,
+                   Map<String, String> valueNumberKeys,
+                   boolean nonShortCircuit,
+                   Map<String, Integer> fieldVersions,
+                   Set<String> contractNonNullFields,
+                   Map<String, LambdaBinding> lambdaBindings) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, valueOrigins, valueNumberKeys, nonShortCircuit,
+                    fieldVersions, contractNonNullFields, lambdaBindings, new HashMap<>());
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins,
+                   Map<String, String> valueNumberKeys,
+                   boolean nonShortCircuit,
+                   Map<String, Integer> fieldVersions,
+                   Set<String> contractNonNullFields,
+                   Map<String, LambdaBinding> lambdaBindings,
+                   Map<String, Set<Integer>> nullableTypeArguments) {
             this.stack = stack;
             this.locals = locals;
             this.localValueIds = localValueIds;
@@ -80,12 +202,25 @@ public class IntraProceduralNullAnalyzer {
             this.phiAliases = phiAliases;
             this.exceptionPath = exceptionPath;
             this.switchDefaultPath = switchDefaultPath;
+            this.valueOrigins = valueOrigins;
+            this.valueNumberKeys = valueNumberKeys;
+            this.nonShortCircuit = nonShortCircuit;
+            this.fieldVersions = fieldVersions;
+            this.contractNonNullFields = contractNonNullFields;
+            this.lambdaBindings = lambdaBindings;
+            this.nullableTypeArguments = nullableTypeArguments;
         }
 
         FrameState copy() {
+            Map<String, Set<Integer>> copiedTypeArguments = new HashMap<>();
+            nullableTypeArguments.forEach((key, value) -> copiedTypeArguments.put(key, new HashSet<>(value)));
             return new FrameState(new ArrayList<>(stack), new HashMap<>(locals),
                     new HashMap<>(localValueIds), new HashMap<>(valueFacts),
-                    new HashMap<>(phiAliases), exceptionPath, switchDefaultPath);
+                    new HashMap<>(phiAliases), exceptionPath, switchDefaultPath,
+                    new HashMap<>(valueOrigins), new HashMap<>(valueNumberKeys),
+                    nonShortCircuit, new HashMap<>(fieldVersions),
+                    new HashSet<>(contractNonNullFields), new HashMap<>(lambdaBindings),
+                    copiedTypeArguments);
         }
 
         boolean isExceptionPath() {
@@ -108,6 +243,43 @@ public class IntraProceduralNullAnalyzer {
                 current = phiAliases.get(current);
             }
             return current;
+        }
+
+        /** 把两个已知等价的值号合并到同一规范值号（union-find 语义）。 */
+        String unionValueNumbers(String a, String b) {
+            if (a == null) return b;
+            if (b == null) return a;
+            String rootA = canonicalValueId(a);
+            String rootB = canonicalValueId(b);
+            if (Objects.equals(rootA, rootB)) return rootA;
+
+            String root = rootA;
+            String other = rootB;
+            phiAliases.put(other, root);
+
+            NullState leftFact = valueFacts.get(rootA);
+            NullState rightFact = valueFacts.get(rootB);
+            if (leftFact != null || rightFact != null) {
+                valueFacts.put(root, NullState.join(leftFact, rightFact));
+            }
+            NullState leftOrigin = valueOrigins.get(rootA);
+            NullState rightOrigin = valueOrigins.get(rootB);
+            if (leftOrigin == null) leftOrigin = rightOrigin;
+            if (leftOrigin != null) valueOrigins.put(root, leftOrigin);
+            valueNumberKeys.replaceAll((key, value) -> canonicalValueId(value));
+            return root;
+        }
+
+        /** 表达式键值号绑定：同一字段/数组加载表达式复用同一个 ValueNumber。 */
+        String valueNumber(String expressionKey, String preferredId) {
+            if (expressionKey == null || preferredId == null) return preferredId;
+            String canonical = canonicalValueId(preferredId);
+            String existing = valueNumberKeys.get(expressionKey);
+            if (existing == null) {
+                valueNumberKeys.put(expressionKey, canonical);
+                return canonical;
+            }
+            return unionValueNumbers(existing, canonical);
         }
 
         private static String phiId(String a, String b) {
@@ -136,6 +308,9 @@ public class IntraProceduralNullAnalyzer {
             recordAlias(incoming, merged);
             NullState joined = NullState.join(valueFacts.get(existing), other.valueFacts.get(incoming));
             if (joined != null) valueFacts.put(merged, joined);
+            NullState origin = valueOrigins.get(existing);
+            if (origin == null) origin = other.valueOrigins.get(incoming);
+            if (origin != null) valueOrigins.put(merged, origin);
             return merged;
         }
 
@@ -193,11 +368,55 @@ public class IntraProceduralNullAnalyzer {
                 switchDefaultPath = true;
                 changed = true;
             }
+            if (other.nonShortCircuit && !nonShortCircuit) {
+                nonShortCircuit = true;
+                changed = true;
+            }
             for (Map.Entry<String, String> alias : other.phiAliases.entrySet()) {
                 String existing = phiAliases.get(alias.getKey());
                 String merged = existing == null ? alias.getValue() : phiId(existing, alias.getValue());
                 if (!Objects.equals(existing, merged)) {
                     phiAliases.put(alias.getKey(), merged);
+                    changed = true;
+                }
+            }
+            for (Map.Entry<String, String> binding : other.valueNumberKeys.entrySet()) {
+                String existing = valueNumberKeys.get(binding.getKey());
+                String incoming = canonicalValueId(binding.getValue());
+                if (existing == null) {
+                    valueNumberKeys.put(binding.getKey(), incoming);
+                    changed = true;
+                } else {
+                    String merged = unionValueNumbers(existing, incoming);
+                    if (!Objects.equals(existing, merged)) {
+                        valueNumberKeys.put(binding.getKey(), merged);
+                        changed = true;
+                    }
+                }
+            }
+            if (!contractNonNullFields.containsAll(other.contractNonNullFields)) {
+                contractNonNullFields.addAll(other.contractNonNullFields);
+                changed = true;
+            }
+            for (Map.Entry<String, LambdaBinding> binding : other.lambdaBindings.entrySet()) {
+                if (!lambdaBindings.containsKey(binding.getKey())) {
+                    lambdaBindings.put(binding.getKey(), binding.getValue());
+                    changed = true;
+                }
+            }
+            for (Map.Entry<String, Set<Integer>> argument : other.nullableTypeArguments.entrySet()) {
+                Set<Integer> existing = nullableTypeArguments.computeIfAbsent(
+                        argument.getKey(), key -> new HashSet<>());
+                if (!existing.containsAll(argument.getValue())) {
+                    existing.addAll(argument.getValue());
+                    changed = true;
+                }
+            }
+            for (Map.Entry<String, Integer> version : other.fieldVersions.entrySet()) {
+                int existing = fieldVersions.getOrDefault(version.getKey(), 0);
+                int merged = Math.max(existing, version.getValue());
+                if (merged != existing) {
+                    fieldVersions.put(version.getKey(), merged);
                     changed = true;
                 }
             }
@@ -238,6 +457,15 @@ public class IntraProceduralNullAnalyzer {
                     changed = true;
                 }
             }
+            Set<String> originIds = new HashSet<>(valueOrigins.keySet());
+            originIds.retainAll(other.valueOrigins.keySet());
+            if (valueOrigins.keySet().removeIf(valueId -> !originIds.contains(valueId))) changed = true;
+            for (String valueId : originIds) {
+                if (valueOrigins.get(valueId) == null && other.valueOrigins.get(valueId) != null) {
+                    valueOrigins.put(valueId, other.valueOrigins.get(valueId));
+                    changed = true;
+                }
+            }
             // 合并操作数栈
             for (int i = 0; i < stack.size(); i++) {
                 StackSlot cur = stack.get(i);
@@ -268,13 +496,21 @@ public class IntraProceduralNullAnalyzer {
             boolean unconditionalDeref,
             int pathComplexity,
             boolean weakEvidence,
-            String weakEvidenceReason
+            String weakEvidenceReason,
+            String valueId,
+            NullState origin,
+            boolean valueUnconditionallyDereferenced,
+            List<InstructionHandle> assignedNullHandles,
+            List<InstructionHandle> doomedHandles,
+            List<InstructionHandle> derefHandles,
+            boolean changeAnchored
     ) {
         public DerefCandidate(InstructionHandle handle,
                               int lineNumber,
                               String instructionText,
                               NullState targetState) {
-            this(handle, lineNumber, instructionText, targetState, false, 0, false, null);
+            this(handle, lineNumber, instructionText, targetState, false, 0, false, null, null, null,
+                    false, List.of(), List.of(), List.of(), true);
         }
 
         public DerefCandidate(InstructionHandle handle,
@@ -285,7 +521,49 @@ public class IntraProceduralNullAnalyzer {
                               int pathComplexity,
                               boolean weakEvidence) {
             this(handle, lineNumber, instructionText, targetState,
-                    unconditionalDeref, pathComplexity, weakEvidence, null);
+                    unconditionalDeref, pathComplexity, weakEvidence, null, null, null,
+                    false, List.of(), List.of(), List.of(), true);
+        }
+
+        public DerefCandidate(InstructionHandle handle,
+                              int lineNumber,
+                              String instructionText,
+                              NullState targetState,
+                              boolean unconditionalDeref,
+                              int pathComplexity,
+                              boolean weakEvidence,
+                              String weakEvidenceReason) {
+            this(handle, lineNumber, instructionText, targetState,
+                    unconditionalDeref, pathComplexity, weakEvidence, weakEvidenceReason, null, null,
+                    false, List.of(), List.of(), List.of(), true);
+        }
+
+        public DerefCandidate(InstructionHandle handle,
+                              int lineNumber,
+                              String instructionText,
+                              NullState targetState,
+                              boolean unconditionalDeref,
+                              int pathComplexity,
+                              boolean weakEvidence,
+                              String weakEvidenceReason,
+                              String valueId,
+                              NullState origin) {
+            this(handle, lineNumber, instructionText, targetState, unconditionalDeref, pathComplexity,
+                    weakEvidence, weakEvidenceReason, valueId, origin, false, List.of(), List.of(), List.of(), true);
+        }
+
+        public DerefCandidate {
+            assignedNullHandles = assignedNullHandles == null
+                    ? List.of() : List.copyOf(assignedNullHandles);
+            doomedHandles = doomedHandles == null ? List.of() : List.copyOf(doomedHandles);
+            derefHandles = derefHandles == null ? List.of() : List.copyOf(derefHandles);
+        }
+
+        public DerefCandidate withChangeAnchored(boolean anchored) {
+            return new DerefCandidate(handle, lineNumber, instructionText, targetState,
+                    unconditionalDeref, pathComplexity, weakEvidence, weakEvidenceReason,
+                    valueId, origin, valueUnconditionallyDereferenced,
+                    assignedNullHandles, doomedHandles, derefHandles, anchored);
         }
     }
 
@@ -307,10 +585,21 @@ public class IntraProceduralNullAnalyzer {
 
     private record ExceptionTypeSet(Set<String> types, boolean unknown) {}
 
-    private final CallGraphBuilder callGraph;
+    private record EdgeKey(int from, int to) {}
+
+    private final ClassRepository callGraph;
+    private final LibraryNullnessModels libraryModels;
+    private final Map<MethodContext, Set<EdgeKey>> infeasibleEdges = new IdentityHashMap<>();
     private final Map<MethodContext, Map<InstructionHandle, FrameState>> analysisCache = new IdentityHashMap<>();
     private final Map<MethodContext, NullState> returnSummaryCache = new IdentityHashMap<>();
     private final Map<MethodContext, UnconditionalDerefAnalyzer> derefAnalyzerCache = new IdentityHashMap<>();
+    private final Map<MethodContext, TypeFrame> typeFrameCache = new IdentityHashMap<>();
+
+    /** 供风险报告使用：给出解引用点 receiver 的轻量类型证据。 */
+    public List<String> typeEvidence(MethodContext ctx, org.apache.bcel.generic.InstructionHandle handle) {
+        if (ctx == null || handle == null) return List.of();
+        return typeFrameCache.computeIfAbsent(ctx, TypeFrame::forMethod).describe(handle);
+    }
 
     private UnconditionalDerefAnalyzer derefAnalyzer(MethodContext ctx) {
         return derefAnalyzerCache.computeIfAbsent(ctx, key -> new UnconditionalDerefAnalyzer(this, key));
@@ -324,11 +613,20 @@ public class IntraProceduralNullAnalyzer {
     }
 
     public IntraProceduralNullAnalyzer() {
-        this(null);
+        this(null, LibraryNullnessModels.EMPTY);
     }
 
-    public IntraProceduralNullAnalyzer(CallGraphBuilder callGraph) {
+    public IntraProceduralNullAnalyzer(ClassRepository callGraph) {
+        this(callGraph, LibraryNullnessModels.EMPTY);
+    }
+
+    public IntraProceduralNullAnalyzer(ClassRepository callGraph, LibraryNullnessModels libraryModels) {
         this.callGraph = callGraph;
+        this.libraryModels = libraryModels == null ? LibraryNullnessModels.EMPTY : libraryModels;
+    }
+
+    public LibraryNullnessModels libraryModels() {
+        return libraryModels;
     }
 
     /**
@@ -338,12 +636,21 @@ public class IntraProceduralNullAnalyzer {
         return analysisCache.computeIfAbsent(ctx, this::runDataflow);
     }
 
+    boolean isEdgeFeasible(MethodContext ctx, InstructionHandle from, InstructionHandle to) {
+        Set<EdgeKey> blocked = infeasibleEdges.get(ctx);
+        if (blocked == null) {
+            analyze(ctx);
+            blocked = infeasibleEdges.get(ctx);
+        }
+        return blocked == null || !blocked.contains(new EdgeKey(from.getPosition(), to.getPosition()));
+    }
+
     private Map<InstructionHandle, FrameState> runDataflow(MethodContext ctx) {
         InstructionList il = ctx.getInstructionList();
         if (il == null || il.isEmpty()) return Map.of();
 
         ConstantPoolGen cpg = ctx.getCpg();
-        MethodGen mg = ctx.getMethodGen();
+        Set<EdgeKey> blocked = infeasibleEdges.computeIfAbsent(ctx, key -> new HashSet<>());
 
         Map<InstructionHandle, FrameState> inStates = new LinkedHashMap<>();
         InstructionHandle entry = il.getStart();
@@ -379,14 +686,23 @@ public class IntraProceduralNullAnalyzer {
                 refineLocal(fallState, tested, !branchIsNull);
                 branchState = downgraded(branchState);
                 fallState = downgraded(fallState);
-                boolean knownNull = tested.state() instanceof DefiniteNull;
-                boolean knownNonNull = tested.state().isDefinitelyNonNull();
-                if (!((branchIsNull && knownNonNull) || (!branchIsNull && knownNull))) {
-                    propagate(target, branchState, inStates, worklist, inQueue);
+                if (hasForwardNonShortCircuit(ih)) {
+                    branchState.nonShortCircuit = true;
+                    fallState.nonShortCircuit = true;
                 }
-                if (fallThrough != null
-                        && !((branchIsNull && knownNull) || (!branchIsNull && knownNonNull))) {
+                boolean knownNull = tested.state().isDefinitelyNull();
+                boolean knownNonNull = tested.state().isDefinitelyNonNull();
+                boolean targetFeasible = !((branchIsNull && knownNonNull) || (!branchIsNull && knownNull));
+                boolean fallFeasible = !((branchIsNull && knownNull) || (!branchIsNull && knownNonNull));
+                if (targetFeasible) {
+                    propagate(target, branchState, inStates, worklist, inQueue);
+                } else {
+                    blocked.add(new EdgeKey(ih.getPosition(), target.getPosition()));
+                }
+                if (fallThrough != null && fallFeasible) {
                     propagate(fallThrough, fallState, inStates, worklist, inQueue);
+                } else if (fallThrough != null) {
+                    blocked.add(new EdgeKey(ih.getPosition(), fallThrough.getPosition()));
                 }
                 continue;
             }
@@ -404,12 +720,18 @@ public class IntraProceduralNullAnalyzer {
                 refineComparedNull(fallState, left, right, !branchIsEqual);
                 branchState = downgraded(branchState);
                 fallState = downgraded(fallState);
-                Boolean knownEqual = knownReferenceEquality(left, right);
-                if (knownEqual == null || knownEqual == branchIsEqual) {
+                Boolean knownEqual = knownReferenceEquality(nextState, left, right);
+                boolean targetFeasible = knownEqual == null || knownEqual == branchIsEqual;
+                boolean fallFeasible = knownEqual == null || knownEqual != branchIsEqual;
+                if (targetFeasible) {
                     propagate(target, branchState, inStates, worklist, inQueue);
+                } else {
+                    blocked.add(new EdgeKey(ih.getPosition(), target.getPosition()));
                 }
-                if (fallThrough != null && (knownEqual == null || knownEqual != branchIsEqual)) {
+                if (fallThrough != null && fallFeasible) {
                     propagate(fallThrough, fallState, inStates, worklist, inQueue);
+                } else if (fallThrough != null) {
+                    blocked.add(new EdgeKey(ih.getPosition(), fallThrough.getPosition()));
                 }
                 continue;
             }
@@ -422,10 +744,9 @@ public class IntraProceduralNullAnalyzer {
             // 模拟普通指令转移
             transfer(ih, inst, nextState, ctx);
 
-            // 成功解引用本身即是非空断言（NO_KABOOM_NN 语义）；monitor 指令保留独立风险判定
+            // 成功解引用本身即是非空断言（NO_KABOOM_NN 语义）
             StackSlot dereferenced = dereferencedSlot(inst, state, cpg);
-            if (dereferenced != null && !(inst instanceof MONITORENTER)
-                    && !(inst instanceof MONITOREXIT)) {
+            if (dereferenced != null) {
                 refineTo(nextState, dereferenced,
                         new NullState.NonNullAfterDeref(ih.getPosition()));
             }
@@ -473,8 +794,10 @@ public class IntraProceduralNullAnalyzer {
             FrameState exceptionalState = state.copy();
             exceptionalState.exceptionPath = true;
             exceptionalState.stack.clear();
-            exceptionalState.valueFacts.clear();
-            exceptionalState.pushState(NullState.DEFINITE_NON_NULL);
+            exceptionalState.valueFacts.replaceAll((id, value) -> new NullState.ExceptionValue(value));
+            exceptionalState.valueOrigins.replaceAll((id, value) -> new NullState.ExceptionValue(value));
+            exceptionalState.locals.replaceAll((slot, value) -> new NullState.ExceptionValue(value));
+            exceptionalState.pushState(new NullState.ExceptionValue(NullState.DEFINITE_NON_NULL));
             propagate(handler.getHandlerPC(), exceptionalState, inStates, worklist, inQueue);
         }
     }
@@ -524,9 +847,8 @@ public class IntraProceduralNullAnalyzer {
                 invoke.getClassName(context.getCpg()),
                 invoke.getMethodName(context.getCpg()),
                 invoke.getSignature(context.getCpg()));
-        List<MethodContext> targets = instruction instanceof INVOKEVIRTUAL || instruction instanceof INVOKEINTERFACE
-                ? callGraph.getPotentialCallees(signature)
-                : Optional.ofNullable(callGraph.getMethodContext(signature)).stream().toList();
+        List<MethodContext> targets = callTargets(context.getSignature(), signature,
+                instruction instanceof INVOKEVIRTUAL || instruction instanceof INVOKEINTERFACE);
         if (targets.isEmpty()) return new ExceptionTypeSet(types, true);
 
         for (MethodContext target : targets) {
@@ -547,7 +869,7 @@ public class IntraProceduralNullAnalyzer {
     }
 
     private void refineLocal(FrameState frame, StackSlot value, boolean isNull) {
-        refineTo(frame, value, isNull ? NullState.DEFINITE_NULL : NullState.DEFINITE_NON_NULL);
+        refineTo(frame, value, isNull ? NullState.CHECKED_NULL : NullState.CHECKED_NON_NULL);
     }
 
     private void refineTo(FrameState frame, StackSlot value, NullState refined) {
@@ -555,9 +877,11 @@ public class IntraProceduralNullAnalyzer {
             frame.locals.put(value.sourceLocalSlot(), refined);
         }
         if (value.valueId() != null) {
+            String canonical = frame.canonicalValueId(value.valueId());
             frame.valueFacts.put(value.valueId(), refined);
+            frame.valueFacts.put(canonical, refined);
             for (Map.Entry<Integer, String> local : frame.localValueIds.entrySet()) {
-                if (value.valueId().equals(local.getValue())) {
+                if (canonical.equals(frame.canonicalValueId(local.getValue()))) {
                     frame.locals.put(local.getKey(), refined);
                 }
             }
@@ -565,9 +889,9 @@ public class IntraProceduralNullAnalyzer {
     }
 
     private void refineComparedNull(FrameState frame, StackSlot left, StackSlot right, boolean equal) {
-        if (left.state() instanceof DefiniteNull) {
+        if (left.state().isDefinitelyNull()) {
             refineLocal(frame, right, equal);
-        } else if (right.state() instanceof DefiniteNull) {
+        } else if (right.state().isDefinitelyNull()) {
             refineLocal(frame, left, equal);
         } else if (equal && left.state().isDefinitelyNonNull()) {
             refineLocal(frame, right, false);
@@ -576,13 +900,17 @@ public class IntraProceduralNullAnalyzer {
         }
     }
 
-    private Boolean knownReferenceEquality(StackSlot left, StackSlot right) {
-        if (left.state() instanceof DefiniteNull && right.state() instanceof DefiniteNull) return true;
-        if ((left.state() instanceof DefiniteNull && right.state().isDefinitelyNonNull())
-                || (right.state() instanceof DefiniteNull && left.state().isDefinitelyNonNull())) {
+    private Boolean knownReferenceEquality(FrameState frame, StackSlot left, StackSlot right) {
+        if (left.state().isDefinitelyNull() && right.state().isDefinitelyNull()) return true;
+        if ((left.state().isDefinitelyNull() && right.state().isDefinitelyNonNull())
+                || (right.state().isDefinitelyNull() && left.state().isDefinitelyNonNull())) {
             return false;
         }
-        if (left.valueId() != null && left.valueId().equals(right.valueId())) return true;
+        if (left.valueId() != null && right.valueId() != null
+                && Objects.equals(frame.canonicalValueId(left.valueId()),
+                                  frame.canonicalValueId(right.valueId()))) {
+            return true;
+        }
         if (left.sourceLocalSlot() != null && left.sourceLocalSlot().equals(right.sourceLocalSlot())) return true;
         return null;
     }
@@ -596,8 +924,37 @@ public class IntraProceduralNullAnalyzer {
         StackSlot predicate = frame.peek(0);
         String predicateId = predicate.valueId();
         if (predicateId == null) return false;
+        if (predicateId.startsWith(INT_CONSTANT_PREFIX)) {
+            return propagateConstantBranch(handle, instruction, frame, predicateId,
+                    inStates, worklist, inQueue);
+        }
+        if (predicateId.startsWith(NON_SHORT_CIRCUIT_PREFIX)) {
+            frame.pop();
+            FrameState branchState = downgraded(frame.copy());
+            FrameState fallState = downgraded(frame.copy());
+            branchState.nonShortCircuit = true;
+            fallState.nonShortCircuit = true;
+            InstructionHandle target = ((BranchInstruction) instruction).getTarget();
+            propagate(target, branchState, inStates, worklist, inQueue);
+            if (handle.getNext() != null) {
+                propagate(handle.getNext(), fallState, inStates, worklist, inQueue);
+            }
+            return true;
+        }
         if (predicateId.startsWith(INSTANCEOF_PREDICATE_PREFIX)) {
             return propagateInstanceOfBranch(handle, instruction, frame, predicateId,
+                    inStates, worklist, inQueue);
+        }
+        if (predicateId.startsWith(MAP_KEY_PREDICATE_PREFIX)) {
+            return propagateMapKeyBranch(handle, instruction, frame, predicateId,
+                    inStates, worklist, inQueue);
+        }
+        if (predicateId.startsWith(OPTIONAL_PRESENT_PREDICATE_PREFIX)) {
+            return propagateOptionalPresentBranch(handle, instruction, frame, predicateId,
+                    inStates, worklist, inQueue);
+        }
+        if (predicateId.startsWith(CONTRACT_PREDICATE_PREFIX)) {
+            return propagateContractBranch(handle, instruction, frame, predicateId,
                     inStates, worklist, inQueue);
         }
         if (!predicateId.startsWith(NULL_CHECK_PREDICATE_PREFIX)) return false;
@@ -627,6 +984,30 @@ public class IntraProceduralNullAnalyzer {
         return true;
     }
 
+    private boolean propagateConstantBranch(InstructionHandle handle,
+                                            Instruction instruction,
+                                            FrameState frame,
+                                            String predicateId,
+                                            Map<InstructionHandle, FrameState> inStates,
+                                            Deque<InstructionHandle> worklist,
+                                            Set<InstructionHandle> inQueue) {
+        int value;
+        try {
+            value = Integer.parseInt(predicateId.substring(INT_CONSTANT_PREFIX.length()));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        frame.pop();
+        FrameState state = downgraded(frame.copy());
+        boolean conditionTrue = value != 0;
+        boolean targetFeasible = (instruction instanceof IFNE) == conditionTrue;
+        InstructionHandle target = ((BranchInstruction) instruction).getTarget();
+        InstructionHandle fallThrough = handle.getNext();
+        if (targetFeasible) propagate(target, state, inStates, worklist, inQueue);
+        else if (fallThrough != null) propagate(fallThrough, state, inStates, worklist, inQueue);
+        return true;
+    }
+
     private boolean propagateInstanceOfBranch(InstructionHandle handle,
                                               Instruction instruction,
                                               FrameState frame,
@@ -652,7 +1033,7 @@ public class IntraProceduralNullAnalyzer {
         InstructionHandle fallThrough = handle.getNext();
         InstructionHandle target = ((BranchInstruction) instruction).getTarget();
         NullState testedState = sourceState(frame, sourceValue);
-        if (testedState instanceof DefiniteNull) {
+        if (testedState.isDefinitelyNull()) {
             if (trueBranchIsTarget) {
                 if (fallThrough != null) propagate(fallThrough, fallState, inStates, worklist, inQueue);
             } else {
@@ -665,12 +1046,104 @@ public class IntraProceduralNullAnalyzer {
         return true;
     }
 
+    private boolean propagateMapKeyBranch(InstructionHandle handle,
+                                          Instruction instruction,
+                                          FrameState frame,
+                                          String predicateId,
+                                          Map<InstructionHandle, FrameState> inStates,
+                                          Deque<InstructionHandle> worklist,
+                                          Set<InstructionHandle> inQueue) {
+        String body = predicateId.substring(MAP_KEY_PREDICATE_PREFIX.length());
+        String[] parts = body.split("\\|", 2);
+        if (parts.length != 2) return false;
+        return propagatePresenceBranch(handle, instruction, frame,
+                "mapget|" + parts[0] + "|" + parts[1], inStates, worklist, inQueue);
+    }
+
+    private boolean propagateOptionalPresentBranch(InstructionHandle handle,
+                                                   Instruction instruction,
+                                                   FrameState frame,
+                                                   String predicateId,
+                                                   Map<InstructionHandle, FrameState> inStates,
+                                                   Deque<InstructionHandle> worklist,
+                                                   Set<InstructionHandle> inQueue) {
+        String receiver = predicateId.substring(OPTIONAL_PRESENT_PREDICATE_PREFIX.length());
+        if (receiver.isEmpty()) return false;
+        return propagatePresenceBranch(handle, instruction, frame,
+                "optionalget|" + receiver, inStates, worklist, inQueue);
+    }
+
+    private boolean propagateContractBranch(InstructionHandle handle,
+                                            Instruction instruction,
+                                            FrameState frame,
+                                            String predicateId,
+                                            Map<InstructionHandle, FrameState> inStates,
+                                            Deque<InstructionHandle> worklist,
+                                            Set<InstructionHandle> inQueue) {
+        String[] parts = predicateId.substring(CONTRACT_PREDICATE_PREFIX.length()).split("\\|", 4);
+        if (parts.length != 4) return false;
+        boolean contractResult = Boolean.parseBoolean(parts[0]);
+        StackSlot receiver = predicateSource(parts[1]);
+        if (receiver == null) return false;
+
+        frame.pop();
+        FrameState branchState = frame.copy();
+        FrameState fallState = frame.copy();
+        String fieldId = fieldValueId(branchState, receiver.valueId(), parts[2], parts[3]);
+        if (fieldId != null) {
+            StackSlot field = new StackSlot(NullState.UNKNOWN, null, 1, fieldId);
+            boolean targetIsContract = (instruction instanceof IFNE) == contractResult;
+            if (targetIsContract) {
+                branchState.contractNonNullFields.add(parts[3]);
+                refineTo(branchState, field, NullState.CHECKED_NON_NULL);
+            } else {
+                fallState.contractNonNullFields.add(parts[3]);
+                refineTo(fallState, field, NullState.CHECKED_NON_NULL);
+            }
+        }
+        branchState = downgraded(branchState);
+        fallState = downgraded(fallState);
+        propagate(((BranchInstruction) instruction).getTarget(), branchState, inStates, worklist, inQueue);
+        if (handle.getNext() != null) {
+            propagate(handle.getNext(), fallState, inStates, worklist, inQueue);
+        }
+        return true;
+    }
+
+    private boolean propagatePresenceBranch(InstructionHandle handle,
+                                            Instruction instruction,
+                                            FrameState frame,
+                                            String resultId,
+                                            Map<InstructionHandle, FrameState> inStates,
+                                            Deque<InstructionHandle> worklist,
+                                            Set<InstructionHandle> inQueue) {
+        frame.pop();
+        FrameState branchState = frame.copy();
+        FrameState fallState = frame.copy();
+        boolean targetMeansPresent = instruction instanceof IFNE;
+        StackSlot result = new StackSlot(NullState.UNKNOWN, null, 1, resultId);
+        refineTo(branchState, result,
+                targetMeansPresent ? NullState.CHECKED_NON_NULL : NullState.CHECKED_NULL);
+        refineTo(fallState, result,
+                targetMeansPresent ? NullState.CHECKED_NULL : NullState.CHECKED_NON_NULL);
+        branchState = downgraded(branchState);
+        fallState = downgraded(fallState);
+        propagate(((BranchInstruction) instruction).getTarget(), branchState, inStates, worklist, inQueue);
+        if (handle.getNext() != null) {
+            propagate(handle.getNext(), fallState, inStates, worklist, inQueue);
+        }
+        return true;
+    }
+
     private NullState sourceState(FrameState frame, StackSlot source) {
         if (source.sourceLocalSlot() != null) {
             return frame.locals.getOrDefault(source.sourceLocalSlot(), NullState.UNKNOWN);
         }
         if (source.valueId() != null) {
-            return frame.valueFacts.getOrDefault(source.valueId(), NullState.UNKNOWN);
+            String canonical = frame.canonicalValueId(source.valueId());
+            NullState fact = frame.valueFacts.get(canonical);
+            return fact == null
+                    ? frame.valueFacts.getOrDefault(source.valueId(), NullState.UNKNOWN) : fact;
         }
         return NullState.UNKNOWN;
     }
@@ -739,7 +1212,9 @@ public class IntraProceduralNullAnalyzer {
         Type[] argTypes = mg.getArgumentTypes();
         for (int i = 0; i < argTypes.length; i++) {
             if (argTypes[i] instanceof ReferenceType) {
-                locals.put(slot, hasNonNullParameterContract(ctx, i)
+                locals.put(slot, NullnessAnnotations.hasUnknownNullnessParameterContract(ctx.getMethod(), i)
+                        ? NullState.UNKNOWN
+                        : hasNonNullParameterContract(ctx, i)
                         ? NullState.DEFINITE_NON_NULL : new FromParam(i));
                 localValueIds.put(slot, "param:" + i);
             } else {
@@ -747,7 +1222,16 @@ public class IntraProceduralNullAnalyzer {
             }
             slot += argTypes[i].getSize();
         }
-        return new FrameState(new ArrayList<>(), locals, localValueIds, new HashMap<>());
+        FrameState frame = new FrameState(new ArrayList<>(), locals, localValueIds, new HashMap<>());
+        for (int i = 0; i < argTypes.length; i++) {
+            if (!(argTypes[i] instanceof ReferenceType)) continue;
+            Set<Integer> indices = NullnessAnnotations
+                    .nullableParameterTypeArgumentIndices(ctx.getMethod(), i);
+            if (!indices.isEmpty()) frame.nullableTypeArguments.put("param:" + i, indices);
+        }
+        frame.contractNonNullFields.addAll(
+                NullnessAnnotations.requiresNonNullFields(ctx.getMethod()));
+        return frame;
     }
 
     private void transfer(InstructionHandle handle, Instruction inst, FrameState frame, MethodContext ctx) {
@@ -774,22 +1258,25 @@ public class IntraProceduralNullAnalyzer {
             frame.push(new StackSlot(NullState.UNKNOWN, null, 1, "intconst:" + value));
         } else if (inst instanceof ALOAD load) {
             NullState val = frame.locals.getOrDefault(load.getIndex(), NullState.UNKNOWN);
-            frame.push(new StackSlot(val, load.getIndex(), 1, frame.localValueIds.get(load.getIndex())));
+            String localId = frame.localValueIds.get(load.getIndex());
+            frame.push(new StackSlot(val, load.getIndex(), 1,
+                    localId == null ? null : frame.canonicalValueId(localId)));
         } else if (inst instanceof ASTORE store) {
             StackSlot top = frame.pop();
             frame.locals.put(store.getIndex(), top.state());
             if (top.valueId() == null) frame.localValueIds.remove(store.getIndex());
-            else frame.localValueIds.put(store.getIndex(), top.valueId());
+            else frame.localValueIds.put(store.getIndex(), frame.canonicalValueId(top.valueId()));
         } else if (inst instanceof LoadInstruction load) {
             Type type = load.getType(cpg);
             NullState value = frame.locals.getOrDefault(load.getIndex(), NullState.UNKNOWN);
+            String localId = frame.localValueIds.get(load.getIndex());
             frame.push(new StackSlot(value, load.getIndex(), type.getSize(),
-                    frame.localValueIds.get(load.getIndex())));
+                    localId == null ? null : frame.canonicalValueId(localId)));
         } else if (inst instanceof StoreInstruction store) {
             StackSlot value = frame.pop();
             frame.locals.put(store.getIndex(), value.state());
             if (value.valueId() == null) frame.localValueIds.remove(store.getIndex());
-            else frame.localValueIds.put(store.getIndex(), value.valueId());
+            else frame.localValueIds.put(store.getIndex(), frame.canonicalValueId(value.valueId()));
             if (value.size() == 2) {
                 frame.locals.remove(store.getIndex() + 1);
                 frame.localValueIds.remove(store.getIndex() + 1);
@@ -907,6 +1394,18 @@ public class IntraProceduralNullAnalyzer {
             requireSize(value2, 1);
             frame.push(value1);
             frame.push(value2);
+        } else if (inst instanceof IAND || inst instanceof IOR) {
+            StackSlot right = frame.pop();
+            StackSlot left = frame.pop();
+            boolean booleanOperands = isBooleanPredicate(left) && isBooleanPredicate(right);
+            boolean nullCheckOperand = isNullPredicate(left) || isNullPredicate(right)
+                    || hasNearNullComparison(handle);
+            if ((booleanOperands && nullCheckOperand) || hasNearNullComparison(handle)) {
+                frame.push(new StackSlot(NullState.UNKNOWN, null, 1,
+                        NON_SHORT_CIRCUIT_PREFIX + "boolean"));
+            } else {
+                frame.pushState(NullState.UNKNOWN, 1);
+            }
         } else if (inst instanceof INSTANCEOF) {
             StackSlot tested = frame.pop();
             String source = predicateSourceId(tested);
@@ -916,19 +1415,30 @@ public class IntraProceduralNullAnalyzer {
             // CHECKCAST 保持栈顶引用空值状态不变
         } else if (inst instanceof GETFIELD gf) {
             StackSlot receiver = frame.pop();
-            String valueId = fieldValueId(receiver.valueId(), gf.getClassName(cpg), gf.getFieldName(cpg));
+            String valueId = fieldValueId(frame, receiver.valueId(), gf.getClassName(cpg), gf.getFieldName(cpg));
+            putNullableTypeArguments(frame, valueId,
+                    nullableTypeArgumentsForField(ctx, gf.getFieldName(cpg)));
             NullState res = NullState.UNKNOWN;
             if (gf.getType(cpg) instanceof ReferenceType) {
                 res = frame.valueFacts.get(valueId);
+                if (res == null && frame.contractNonNullFields.contains(gf.getFieldName(cpg))) {
+                    res = NullState.CHECKED_NON_NULL;
+                }
                 if (res == null) {
                     res = fieldContractState(gf.getClassName(cpg), gf.getFieldName(cpg),
                             gf.getType(cpg).getSignature());
                 }
                 if (res == null) res = new FromField(gf.getClassName(cpg), gf.getFieldName(cpg));
+                if (valueId != null) {
+                    frame.valueOrigins.put(valueId,
+                            new FromField(gf.getClassName(cpg), gf.getFieldName(cpg)));
+                }
             }
             frame.push(new StackSlot(res, null, gf.getType(cpg).getSize(), valueId));
         } else if (inst instanceof GETSTATIC gs) {
-            String valueId = staticFieldValueId(gs.getClassName(cpg), gs.getFieldName(cpg));
+            String valueId = staticFieldValueId(frame, gs.getClassName(cpg), gs.getFieldName(cpg));
+            putNullableTypeArguments(frame, valueId,
+                    nullableTypeArgumentsForField(ctx, gs.getFieldName(cpg)));
             NullState res = NullState.UNKNOWN;
             if (gs.getType(cpg) instanceof ReferenceType) {
                 res = frame.valueFacts.get(valueId);
@@ -937,12 +1447,14 @@ public class IntraProceduralNullAnalyzer {
                             gs.getType(cpg).getSignature());
                 }
                 if (res == null) res = new FromStaticField(gs.getClassName(cpg), gs.getFieldName(cpg));
+                frame.valueOrigins.put(valueId,
+                        new FromStaticField(gs.getClassName(cpg), gs.getFieldName(cpg)));
             }
             frame.push(new StackSlot(res, null, gs.getType(cpg).getSize(), valueId));
         } else if (inst instanceof AALOAD) {
             StackSlot index = frame.pop();
             StackSlot array = frame.pop();
-            String elementId = arrayElementValueId(array.valueId(), index.valueId());
+            String elementId = arrayElementValueId(frame, array.valueId(), index.valueId());
             NullState elementState = elementId == null
                     ? NullState.UNKNOWN : frame.valueFacts.getOrDefault(elementId, NullState.UNKNOWN);
             frame.push(new StackSlot(elementState, null, 1, elementId));
@@ -951,7 +1463,7 @@ public class IntraProceduralNullAnalyzer {
             StackSlot index = frame.pop();
             StackSlot array = frame.pop();
             if (array.valueId() != null) {
-                String elementId = arrayElementValueId(array.valueId(), index.valueId());
+                String elementId = arrayElementValueId(frame, array.valueId(), index.valueId());
                 if (elementId == null) {
                     invalidateArrayElements(frame, array.valueId());
                 } else if (value.state() instanceof Unknown) {
@@ -963,12 +1475,58 @@ public class IntraProceduralNullAnalyzer {
         } else if (inst instanceof PUTFIELD putField) {
             StackSlot value = frame.pop();
             StackSlot receiver = frame.pop();
-            invalidateValuePath(frame, fieldValueId(receiver.valueId(),
-                    putField.getClassName(cpg), putField.getFieldName(cpg)));
+            String owner = putField.getClassName(cpg);
+            String field = putField.getFieldName(cpg);
+            if (receiver.valueId() != null) {
+                String key = frame.canonicalValueId(receiver.valueId()) + "|" + owner + "|" + field;
+                setFieldVersion(frame, "instance:" + key, handle.getPosition());
+            }
+            String fieldId = fieldValueId(frame, receiver.valueId(), owner, field);
+            if (fieldId != null) {
+                if (value.state() instanceof Unknown) {
+                    frame.valueFacts.remove(fieldId);
+                    frame.valueOrigins.remove(fieldId);
+                } else {
+                    frame.valueFacts.put(fieldId, value.state());
+                    frame.valueOrigins.put(fieldId, new FromField(owner, field));
+                }
+            } else {
+                invalidateValuePath(frame, null);
+            }
         } else if (inst instanceof PUTSTATIC putStatic) {
-            frame.pop();
-            invalidateValuePath(frame, staticFieldValueId(
-                    putStatic.getClassName(cpg), putStatic.getFieldName(cpg)));
+            StackSlot value = frame.pop();
+            String owner = putStatic.getClassName(cpg);
+            String field = putStatic.getFieldName(cpg);
+            setFieldVersion(frame, "static:" + owner + "." + field, handle.getPosition());
+            String fieldId = staticFieldValueId(frame, owner, field);
+            if (value.state() instanceof Unknown) {
+                frame.valueFacts.remove(fieldId);
+                frame.valueOrigins.remove(fieldId);
+            } else {
+                frame.valueFacts.put(fieldId, value.state());
+                frame.valueOrigins.put(fieldId, new FromStaticField(owner, field));
+            }
+        } else if (inst instanceof INVOKEDYNAMIC dynamic) {
+            int consumedSlots = Math.max(0, inst.consumeStack(cpg));
+            List<StackSlot> captures = new ArrayList<>();
+            int poppedSlots = 0;
+            while (poppedSlots < consumedSlots && !frame.stack.isEmpty()) {
+                StackSlot value = frame.pop();
+                captures.add(value);
+                poppedSlots += value.size();
+            }
+            Type returnType = dynamic.getReturnType(cpg);
+            if (!Type.VOID.equals(returnType)) {
+                boolean reference = returnType instanceof ReferenceType;
+                String lambdaId = reference ? "lambda:" + instructionId : null;
+                if (lambdaId != null) {
+                    LambdaImplementationResolver.resolve(ctx, dynamic).ifPresent(implementation ->
+                            frame.lambdaBindings.put(lambdaId,
+                                    new LambdaBinding(implementation, List.copyOf(captures))));
+                }
+                NullState state = reference ? NullState.DEFINITE_NON_NULL : NullState.UNKNOWN;
+                frame.push(new StackSlot(state, null, returnType.getSize(), lambdaId));
+            }
         } else if (inst instanceof InvokeInstruction invoke) {
             Type[] argumentTypes = invoke.getArgumentTypes(cpg);
             MethodSignature callee = new MethodSignature(
@@ -990,29 +1548,87 @@ public class IntraProceduralNullAnalyzer {
             if (poppedSlots != consumedSlots) {
                 throw new IllegalStateException("Invocation consumed an incomplete category-2 value");
             }
+            LambdaBinding lambdaBinding = null;
+            String receiverId = consumedValues.isEmpty() ? null : consumedValues.get(0).valueId();
+            if (receiverId != null && receiverId.startsWith("lambda:")) {
+                lambdaBinding = frame.lambdaBindings.get(receiverId);
+            }
+            if (lambdaBinding == null && !consumedValues.isEmpty()) {
+                NullState receiverState = consumedValues.get(0).state();
+                if (receiverState instanceof NullState.FromLambda fromLambda) {
+                    lambdaBinding = lambdaBinding(fromLambda, List.of());
+                } else if (receiverState instanceof FromCall receiverCall) {
+                    MethodContext producer = callGraph == null
+                            || receiverCall.callee().equals(ctx.getSignature())
+                            ? null : callGraph.getMethodContext(receiverCall.callee());
+                    NullState produced = producer == null ? null : summarizeReturnState(producer);
+                    if (produced instanceof NullState.FromLambda fromLambda) {
+                        lambdaBinding = lambdaBinding(fromLambda, receiverCall.arguments());
+                    }
+                }
+            }
+            MethodSignature tracedCallee = lambdaBinding == null ? callee : lambdaBinding.implementation();
+            List<NullState> tracedArgumentStates = lambdaBinding == null
+                    ? argumentStates : concat(lambdaBinding.captures(), argumentStates);
             if (!isKnownNonMutatingCall(callee)) {
                 for (StackSlot value : consumedValues) {
-                    if (value.valueId() != null) invalidateReceiverFields(frame, value.valueId());
+                    if (value.valueId() != null) {
+                        invalidateReceiverFields(frame, value.valueId());
+                        invalidateCheckedFacts(frame, value.valueId(), "CALL_SIDE_EFFECT");
+                    }
                 }
                 frame.valueFacts.keySet().removeIf(valueId -> valueId.startsWith("static:")
                         || valueId.startsWith("array-element:"));
+            }
+            applyEnsuresNonNull(frame, callee, consumedValues);
+            if (isAssertionMethod(callee) && argumentTypes.length > 0) {
+                int firstArgumentIndex = consumedValues.size() - argumentTypes.length;
+                if (firstArgumentIndex >= 0 && firstArgumentIndex < consumedValues.size()) {
+                    refineTo(frame, consumedValues.get(firstArgumentIndex), NullState.CHECKED_NON_NULL);
+                }
             }
             Type retType = invoke.getReturnType(cpg);
             if (!Type.VOID.equals(retType)) {
                 NullState res;
                 if (retType instanceof ReferenceType) {
+                    NullState modeled = libraryModels.returnState(callee);
                     String libraryNullable = nullableLibraryMethod(callee);
-                    res = libraryNullable != null
+                    boolean nullableElement = isNullableContainerElement(callee, frame, consumedValues);
+                    res = lambdaBinding != null
+                            ? new FromCall(tracedCallee, tracedArgumentStates, false)
+                            : nullableElement
+                            ? new NullState.FromLibraryNullable("GenericElement:" + callee.getMethodName())
+                            : modeled != null
+                            ? modeled
+                            : libraryNullable != null
                             ? new NullState.FromLibraryNullable(libraryNullable)
                             : isRequireNonNull(callee)
                             ? NullState.DEFINITE_NON_NULL
                             : new FromCall(callee, argumentStates,
                             inst instanceof INVOKEVIRTUAL || inst instanceof INVOKEINTERFACE);
-                    frame.valueFacts.remove(instructionId);
-                    frame.push(new StackSlot(res, null, retType.getSize(), instructionId));
+                    String resultId = syntheticResultId(callee, consumedValues, instructionId);
+                    MethodContext calleeCtx = callGraph == null
+                            ? null : callGraph.getMethodContext(callee);
+                    if (calleeCtx != null) {
+                        putNullableTypeArguments(frame, resultId, NullnessAnnotations
+                                .nullableReturnTypeArgumentIndices(calleeCtx.getMethod()));
+                    }
+                    NullState refined = frame.valueFacts.get(frame.canonicalValueId(resultId));
+                    if (refined == null) refined = frame.valueFacts.get(resultId);
+                    if (refined != null
+                            && (refined.isDefinitelyNonNull() || refined.isDefinitelyNull())) {
+                        res = refined;
+                    }
+                    frame.valueFacts.remove(resultId);
+                    if (res instanceof NullState.FromLibraryNullable || res instanceof FromCall) {
+                        frame.valueOrigins.put(resultId, res);
+                    } else {
+                        frame.valueOrigins.remove(resultId);
+                    }
+                    frame.push(new StackSlot(res, null, retType.getSize(), resultId));
                 } else {
-                    String nullCheckPredicate = Type.BOOLEAN.equals(retType) && nullCheckArgument != null
-                            ? nullCheckPredicateId(callee, nullCheckArgument) : null;
+                    String nullCheckPredicate = Type.BOOLEAN.equals(retType)
+                            ? booleanPredicateId(callee, nullCheckArgument, consumedValues) : null;
                     if (nullCheckPredicate != null) {
                         frame.push(new StackSlot(NullState.UNKNOWN, null, retType.getSize(), nullCheckPredicate));
                     } else {
@@ -1035,7 +1651,76 @@ public class IntraProceduralNullAnalyzer {
         }
     }
 
-    private static String nullableLibraryMethod(MethodSignature signature) {
+    private static boolean isBooleanPredicate(StackSlot slot) {
+        String id = slot.valueId();
+        return id != null && (id.startsWith(NULL_CHECK_PREDICATE_PREFIX)
+                || id.startsWith(MAP_KEY_PREDICATE_PREFIX)
+                || id.startsWith(OPTIONAL_PRESENT_PREDICATE_PREFIX)
+                || id.startsWith(INSTANCEOF_PREDICATE_PREFIX)
+                || id.startsWith(NON_SHORT_CIRCUIT_PREFIX));
+    }
+
+    private static boolean isNullPredicate(StackSlot slot) {
+        String id = slot.valueId();
+        return id != null && id.startsWith(NULL_CHECK_PREDICATE_PREFIX);
+    }
+
+    /** 从 null 比较向前查找按位布尔运算，识别 `x != null & expr` 形态。 */
+    private static boolean hasForwardNonShortCircuit(InstructionHandle handle) {
+        InstructionHandle current = handle.getNext();
+        for (int i = 0; i < 16 && current != null; i++, current = current.getNext()) {
+            Instruction inst = current.getInstruction();
+            if (inst instanceof org.apache.bcel.generic.IAND
+                    || inst instanceof org.apache.bcel.generic.IOR) {
+                return true;
+            }
+            if (inst instanceof ReturnInstruction) break;
+        }
+        return false;
+    }
+
+    /** 源码 `x != null & expr` 会先生成 null 分支再按位与，这里做有界回溯识别。 */
+    private static boolean hasNearNullComparison(InstructionHandle handle) {
+        InstructionHandle current = handle.getPrev();
+        for (int i = 0; i < 10 && current != null; i++, current = current.getPrev()) {
+            Instruction inst = current.getInstruction();
+            if (inst instanceof org.apache.bcel.generic.IFNULL
+                    || inst instanceof org.apache.bcel.generic.IFNONNULL
+                    || inst instanceof org.apache.bcel.generic.IF_ACMPEQ
+                    || inst instanceof org.apache.bcel.generic.IF_ACMPNE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isNullableContainerElement(MethodSignature signature,
+                                               FrameState frame,
+                                               List<StackSlot> consumedValues) {
+        if (consumedValues.isEmpty()) return false;
+        String owner = signature.getClassName();
+        String name = signature.getMethodName();
+        int argumentIndex;
+        if (("java.util.List".equals(owner) || "java.util.ArrayList".equals(owner)
+                || "java.util.LinkedList".equals(owner) || "java.util.Collection".equals(owner))
+                && "get".equals(name)) {
+            argumentIndex = 0;
+        } else if (("java.util.Map".equals(owner) || "java.util.HashMap".equals(owner)
+                || "java.util.LinkedHashMap".equals(owner) || "java.util.TreeMap".equals(owner))
+                && ("get".equals(name) || "getOrDefault".equals(name))) {
+            argumentIndex = 1;
+        } else if ("java.util.Optional".equals(owner)
+                && ("get".equals(name) || "orElse".equals(name) || "orElseThrow".equals(name))) {
+            argumentIndex = 0;
+        } else {
+            return false;
+        }
+        return nullableTypeArgumentsOf(frame, consumedValues.get(0).valueId()).contains(argumentIndex);
+    }
+
+    private String nullableLibraryMethod(MethodSignature signature) {
+        String modeled = libraryModels.nullableMethodName(signature);
+        if (modeled != null) return modeled;
         String owner = signature.getClassName();
         String name = signature.getMethodName();
         String descriptor = signature.getDescriptor();
@@ -1061,19 +1746,118 @@ public class IntraProceduralNullAnalyzer {
     }
 
     private boolean isRequireNonNull(MethodSignature signature) {
-        return "java.util.Objects".equals(signature.getClassName())
-                && "requireNonNull".equals(signature.getMethodName());
+        return libraryModels.isNonNullReturn(signature) || isAssertionMethod(signature);
     }
 
-    private boolean isKnownNonMutatingCall(MethodSignature signature) {
-        if (!"java.util.Objects".equals(signature.getClassName())) return false;
-        return switch (signature.getMethodName()) {
-            case "isNull" -> "(Ljava/lang/Object;)Z".equals(signature.getDescriptor());
-            case "nonNull" -> "(Ljava/lang/Object;)Z".equals(signature.getDescriptor());
-            case "requireNonNull" -> "(Ljava/lang/Object;)Ljava/lang/Object;".equals(signature.getDescriptor())
-                    || "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;".equals(signature.getDescriptor());
-            default -> false;
-        };
+    private boolean isAssertionMethod(MethodSignature signature) {
+        if (libraryModels.isAssertionMethod(signature)) return true;
+        String owner = signature.getClassName();
+        String name = signature.getMethodName();
+        return ("java.util.Objects".equals(owner) && "requireNonNull".equals(name))
+                || ("com.google.common.base.Preconditions".equals(owner) && "checkNotNull".equals(name))
+                || ("org.springframework.util.Assert".equals(owner)
+                    && ("notNull".equals(name) || "stateNotNull".equals(name)))
+                || ("org.apache.commons.lang3.Validate".equals(owner) && "notNull".equals(name))
+                || ("org.junit.Assert".equals(owner) && "assertNotNull".equals(name))
+                || ("org.junit.jupiter.api.Assertions".equals(owner) && "assertNotNull".equals(name));
+    }
+
+    public boolean isKnownNonMutatingCall(MethodSignature signature) {
+        if (isAssertionMethod(signature)) return true;
+        String owner = signature.getClassName();
+        String name = signature.getMethodName();
+        if ("java.util.Objects".equals(owner)) {
+            return switch (name) {
+                case "isNull", "nonNull" -> "(Ljava/lang/Object;)Z".equals(signature.getDescriptor());
+                default -> false;
+            };
+        }
+        if ("java.util.Map".equals(owner) || "java.util.HashMap".equals(owner)
+                || "java.util.LinkedHashMap".equals(owner) || "java.util.TreeMap".equals(owner)) {
+            return "containsKey".equals(name) && "(Ljava/lang/Object;)Z".equals(signature.getDescriptor());
+        }
+        if ("java.util.Optional".equals(owner)) {
+            return "isPresent".equals(name) && "()Z".equals(signature.getDescriptor());
+        }
+        return false;
+    }
+
+    private void applyEnsuresNonNull(FrameState frame,
+                                     MethodSignature callee,
+                                     List<StackSlot> consumedValues) {
+        MethodContext calleeCtx = callGraph == null ? null : callGraph.getMethodContext(callee);
+        if (calleeCtx == null) return;
+        List<String> fields = NullnessAnnotations.ensuresNonNullFields(calleeCtx.getMethod());
+        if (fields.isEmpty()) return;
+        String owner = callee.getClassName();
+        boolean isStatic = calleeCtx.getMethod().isStatic();
+        String receiver = consumedValues.isEmpty() ? null : predicateSourceId(consumedValues.get(0));
+        frame.contractNonNullFields.addAll(fields);
+        for (String field : fields) {
+            String fieldId = isStatic
+                    ? staticFieldValueId(frame, owner, field)
+                    : receiver == null ? null : fieldValueId(frame, receiver, owner, field);
+            if (fieldId != null) frame.valueFacts.put(fieldId, NullState.CHECKED_NON_NULL);
+        }
+    }
+
+    private String booleanPredicateId(MethodSignature signature,
+                                      StackSlot argument,
+                                      List<StackSlot> consumedValues) {
+        String nullPredicate = nullCheckPredicateId(signature, argument);
+        if (nullPredicate != null) return nullPredicate;
+        MethodContext calleeCtx = callGraph == null ? null : callGraph.getMethodContext(signature);
+        if (calleeCtx != null && !consumedValues.isEmpty()) {
+            String receiver = predicateSourceId(consumedValues.get(0));
+            String owner = signature.getClassName();
+            for (NullnessAnnotations.EnsuresNonNullIf contract
+                    : NullnessAnnotations.ensuresNonNullIf(calleeCtx.getMethod())) {
+                boolean declared = Arrays.stream(calleeCtx.getJavaClass().getFields())
+                        .anyMatch(field -> field.getName().equals(contract.expression()));
+                if (declared && receiver != null) {
+                    return CONTRACT_PREDICATE_PREFIX + contract.result() + "|" + receiver
+                            + "|" + owner + "|" + contract.expression();
+                }
+            }
+        }
+        String owner = signature.getClassName();
+        String name = signature.getMethodName();
+        if (("java.util.Map".equals(owner) || "java.util.HashMap".equals(owner)
+                || "java.util.LinkedHashMap".equals(owner) || "java.util.TreeMap".equals(owner))
+                && "containsKey".equals(name) && consumedValues.size() >= 2) {
+            String receiver = predicateSourceId(consumedValues.get(0));
+            String key = predicateSourceId(consumedValues.get(1));
+            return receiver == null || key == null
+                    ? null : MAP_KEY_PREDICATE_PREFIX + receiver + "|" + key;
+        }
+        if ("java.util.Optional".equals(owner) && "isPresent".equals(name)
+                && !consumedValues.isEmpty()) {
+            String receiver = predicateSourceId(consumedValues.get(0));
+            return receiver == null ? null : OPTIONAL_PRESENT_PREDICATE_PREFIX + receiver;
+        }
+        return null;
+    }
+
+    private String syntheticResultId(MethodSignature signature,
+                                     List<StackSlot> consumedValues,
+                                     String fallbackId) {
+        if (consumedValues.isEmpty()) return fallbackId;
+        String receiver = predicateSourceId(consumedValues.get(0));
+        String owner = signature.getClassName();
+        String name = signature.getMethodName();
+        if (("java.util.Map".equals(owner) || "java.util.HashMap".equals(owner)
+                || "java.util.LinkedHashMap".equals(owner) || "java.util.TreeMap".equals(owner))
+                && "get".equals(name) && consumedValues.size() >= 2) {
+            String key = predicateSourceId(consumedValues.get(1));
+            return receiver == null || key == null ? fallbackId
+                    : "mapget|" + receiver + "|" + key;
+        }
+        if ("java.util.Optional".equals(owner)
+                && ("get".equals(name) || "orElseThrow".equals(name))) {
+            return receiver == null ? fallbackId
+                    : "optionalget|" + receiver;
+        }
+        return fallbackId;
     }
 
     private String nullCheckPredicateId(MethodSignature signature, StackSlot argument) {
@@ -1088,24 +1872,93 @@ public class IntraProceduralNullAnalyzer {
         return NULL_CHECK_PREDICATE_PREFIX + (trueMeansNull ? "null" : "nonnull") + "|" + source;
     }
 
+    private static LambdaBinding lambdaBinding(NullState.FromLambda lambda,
+                                               List<NullState> outerArguments) {
+        List<StackSlot> captures = lambda.captures().stream()
+                .map(capture -> {
+                    if (capture instanceof NullState.FromParam fromParam
+                            && fromParam.paramIndex() >= 0
+                            && fromParam.paramIndex() < outerArguments.size()) {
+                        return outerArguments.get(fromParam.paramIndex());
+                    }
+                    return capture;
+                })
+                .map(state -> new StackSlot(state, null, 1, null))
+                .toList();
+        return new LambdaBinding(lambda.implementation(), captures);
+    }
+
+    private static List<NullState> concat(List<StackSlot> captures, List<NullState> arguments) {
+        List<NullState> result = new ArrayList<>(captures.size() + arguments.size());
+        for (StackSlot capture : captures) result.add(capture.state());
+        result.addAll(arguments);
+        return result;
+    }
+
     private String predicateSourceId(StackSlot value) {
         return value.valueId() == null
                 ? value.sourceLocalSlot() == null ? null : "slot:" + value.sourceLocalSlot()
                 : "id:" + value.valueId();
     }
 
-    private String fieldValueId(String receiverId, String ownerClass, String fieldName) {
-        return receiverId == null ? null : "field:" + receiverId + "." + ownerClass + "." + fieldName;
+    private List<MethodContext> callTargets(MethodSignature caller,
+                                            MethodSignature callee,
+                                            boolean virtualDispatch) {
+        if (callGraph == null) return List.of();
+        if (!virtualDispatch) {
+            return Optional.ofNullable(callGraph.getMethodContext(callee)).stream().toList();
+        }
+        return callGraph.getExternalCalleeContexts(caller, callee);
     }
 
-    private String staticFieldValueId(String ownerClass, String fieldName) {
-        return "static:" + ownerClass + "." + fieldName;
+    private String fieldValueId(FrameState frame, String receiverId, String ownerClass, String fieldName) {
+        if (receiverId == null) return null;
+        String canonical = frame.canonicalValueId(receiverId);
+        String key = canonical + "|" + ownerClass + "|" + fieldName;
+        int version = frame.fieldVersions.getOrDefault("instance:" + key, 0);
+        String preferred = "field:" + canonical + "." + ownerClass + "." + fieldName + "@v" + version;
+        return frame.valueNumber("field|" + key + "@v" + version, preferred);
+    }
+
+    private Set<Integer> nullableTypeArgumentsForField(MethodContext context, String fieldName) {
+        org.apache.bcel.classfile.Field[] fields = context.getJavaClass().getFields();
+        for (org.apache.bcel.classfile.Field field : fields) {
+            if (fieldName.equals(field.getName())) {
+                return NullnessAnnotations.nullableFieldTypeArgumentIndices(field);
+            }
+        }
+        return Set.of();
+    }
+
+    private void putNullableTypeArguments(FrameState frame, String valueId, Set<Integer> indices) {
+        if (valueId == null || indices.isEmpty()) return;
+        frame.nullableTypeArguments.put(frame.canonicalValueId(valueId), new HashSet<>(indices));
+    }
+
+    private Set<Integer> nullableTypeArgumentsOf(FrameState frame, String valueId) {
+        if (valueId == null) return Set.of();
+        Set<Integer> indices = frame.nullableTypeArguments.get(frame.canonicalValueId(valueId));
+        if (indices == null) indices = frame.nullableTypeArguments.get(valueId);
+        return indices == null ? Set.of() : indices;
+    }
+
+    private void setFieldVersion(FrameState frame, String key, int instructionPosition) {
+        frame.fieldVersions.put(key, instructionPosition);
+    }
+
+    private String staticFieldValueId(FrameState frame, String ownerClass, String fieldName) {
+        String key = ownerClass + "." + fieldName;
+        int version = frame.fieldVersions.getOrDefault("static:" + key, 0);
+        return "static:" + key + "@v" + version;
     }
 
     private NullState fieldContractState(String ownerClass, String fieldName, String fieldDescriptor) {
         if (callGraph == null) return null;
         return callGraph.getFieldDeclaration(ownerClass, fieldName, fieldDescriptor)
                 .map(declaration -> {
+                    if (NullnessAnnotations.hasUnknownNullnessFieldContract(declaration.field())) {
+                        return NullState.UNKNOWN;
+                    }
                     if (NullnessAnnotations.hasNullableFieldContract(declaration.field())) {
                         return NullState.MAYBE_NULL;
                     }
@@ -1116,25 +1969,63 @@ public class IntraProceduralNullAnalyzer {
                 .orElse(null);
     }
 
-    private String arrayElementValueId(String arrayId, String indexId) {
-        return arrayId == null || indexId == null ? null : "array-element:" + arrayId + "[" + indexId + "]";
+    private String arrayElementValueId(FrameState frame, String arrayId, String indexId) {
+        if (arrayId == null || indexId == null) return null;
+        String canonicalArray = frame.canonicalValueId(arrayId);
+        String canonicalIndex = frame.canonicalValueId(indexId);
+        String preferred = "array-element:" + canonicalArray + "[" + canonicalIndex + "]";
+        return frame.valueNumber("array-element|" + canonicalArray + "|" + canonicalIndex, preferred);
     }
 
     private void invalidateArrayElements(FrameState frame, String arrayId) {
-        String prefix = "array-element:" + arrayId + "[";
+        if (arrayId == null) return;
+        String canonical = frame.canonicalValueId(arrayId);
+        String prefix = "array-element:" + canonical + "[";
         frame.valueFacts.keySet().removeIf(valueId -> valueId.startsWith(prefix));
     }
 
     private void invalidateValuePath(FrameState frame, String valueId) {
         if (valueId != null) {
+            String canonical = frame.canonicalValueId(valueId);
             frame.valueFacts.keySet().removeIf(candidate ->
-                    candidate.equals(valueId) || candidate.startsWith(valueId + "."));
+                    candidate.equals(canonical) || candidate.startsWith(canonical + "."));
+            frame.valueOrigins.keySet().removeIf(candidate ->
+                    candidate.equals(canonical) || candidate.startsWith(canonical + "."));
         }
     }
 
     private void invalidateReceiverFields(FrameState frame, String receiverId) {
-        String prefix = "field:" + receiverId + ".";
+        if (receiverId == null) return;
+        String canonical = frame.canonicalValueId(receiverId);
+        String prefix = "field:" + canonical + ".";
         frame.valueFacts.keySet().removeIf(valueId -> valueId.startsWith(prefix));
+        frame.valueOrigins.keySet().removeIf(valueId -> valueId.startsWith(prefix));
+    }
+
+    /** 把因未知副作用而不可信的判空结论标记为 Invalidated，而不是直接沿用。 */
+    private void invalidateCheckedFacts(FrameState frame, String receiverId, String cause) {
+        if (receiverId == null) return;
+        String canonical = frame.canonicalValueId(receiverId);
+        String fieldPrefix = "field:" + canonical + ".";
+        Set<String> affected = new HashSet<>();
+        for (Map.Entry<String, NullState> entry : frame.valueFacts.entrySet()) {
+            if (!entry.getValue().isChecked()) continue;
+            String key = frame.canonicalValueId(entry.getKey());
+            if (key.equals(canonical) || key.startsWith(fieldPrefix) || key.startsWith("static:")) {
+                affected.add(entry.getKey());
+            }
+        }
+        for (String key : affected) {
+            frame.valueFacts.put(key, new NullState.Invalidated(frame.valueFacts.get(key), cause));
+        }
+        for (Map.Entry<Integer, String> local : frame.localValueIds.entrySet()) {
+            String key = frame.canonicalValueId(local.getValue());
+            if (!affected.contains(key) && !affected.contains(local.getValue())) continue;
+            NullState state = frame.locals.get(local.getKey());
+            if (state != null && state.isChecked()) {
+                frame.locals.put(local.getKey(), new NullState.Invalidated(state, cause));
+            }
+        }
     }
 
     private void requireSize(StackSlot value, int expectedSize) {
@@ -1158,7 +2049,8 @@ public class IntraProceduralNullAnalyzer {
             if (frame == null) continue;
 
             Instruction inst = ih.getInstruction();
-            NullState targetState = extractDereferencedState(inst, frame, cpg);
+            StackSlot targetSlot = dereferencedSlot(inst, frame, cpg);
+            NullState targetState = targetSlot == null ? null : targetSlot.state();
             if (targetState == null || !targetState.isPotentiallyRisky()) continue;
 
             boolean unconditional = derefAnalyzer.isOnAllPaths(ih);
@@ -1168,12 +2060,218 @@ public class IntraProceduralNullAnalyzer {
             String weakReason = null;
             if (frame.isExceptionPath()) weakReason = "EXCEPTION_PATH";
             else if (frame.isSwitchDefaultPath()) weakReason = "SWITCH_DEFAULT";
-            else if (isInsideNullCatch(ctx, ih)) weakReason = "NULL_CATCH";
+            else if (isInsideExplicitNullCatch(ctx, ih)) weakReason = "NULL_CATCH";
             else if (hasManyPrecedingNullTests(ctx, ih)) weakReason = "MANY_NULL_TESTS";
+            else if (targetState instanceof NullState.Invalidated) weakReason = "INVALIDATED_BY_CALL";
+            else if (frame.nonShortCircuit) weakReason = "NON_SHORT_CIRCUIT";
+
+            String valueId = targetSlot.valueId();
+            String canonical = frame.canonicalValueId(valueId);
+            NullState origin = canonical == null ? null : frame.valueOrigins.get(canonical);
+            if (origin == null && valueId != null) origin = frame.valueOrigins.get(valueId);
+            if (origin == null && (targetState instanceof FromCall
+                    || targetState instanceof FromField || targetState instanceof FromStaticField
+                    || targetState instanceof NullState.FromLibraryNullable)) {
+                origin = targetState;
+            }
+            List<InstructionHandle> nullSources = prunePostDominated(
+                    findNullSourceHandles(ctx, frames, frame, canonical), derefAnalyzer);
+            List<InstructionHandle> doomedHandles = prunePostDominated(
+                    findDoomedHandles(ctx, frames, frame, canonical, derefAnalyzer), derefAnalyzer);
+            List<InstructionHandle> derefHandles = prunePostDominated(
+                    findDerefHandles(ctx, frames, frame, canonical), derefAnalyzer);
+            boolean valueUnconditional = nullSources.stream()
+                    .anyMatch(source -> derefAnalyzer.isUnconditionallyDereferenced(source, canonical));
             risks.add(new DerefCandidate(ih, ctx.getLineNumber(ih), inst.toString(cpg.getConstantPool()),
-                    targetState, unconditional, pathComplexity, weakReason != null, weakReason));
+                    targetState, unconditional, pathComplexity, weakReason != null, weakReason,
+                    valueId, origin, valueUnconditional, nullSources, doomedHandles, derefHandles, true));
         }
         return risks;
+    }
+
+    /**
+     * 以变更点为锚点扩展候选：除了变更指令本身，还覆盖从变更点沿 CFG 可达的解引用指令。
+     * 这样“变更处赋空、未变更处解引用”也能产生候选，再由 ChangeImpactAnalyzer 判定是否真正锚定。
+     */
+    public List<DerefCandidate> findDereferenceRisks(MethodContext ctx, ChangedMethodDetail detail) {
+        if (detail == null || detail.methodLevel() || detail.changedHandles().isEmpty()) {
+            return findDereferenceRisks(ctx, detail == null ? Set.of() : detail.changedHandles());
+        }
+        ChangeImpactAnalyzer impact = new ChangeImpactAnalyzer(this);
+        Set<InstructionHandle> reachable = impact.reachableFromChange(ctx, detail);
+        Set<InstructionHandle> expanded = new LinkedHashSet<>(detail.changedHandles());
+        Map<InstructionHandle, FrameState> frames = analyze(ctx);
+        ConstantPoolGen cpg = ctx.getCpg();
+        for (InstructionHandle handle : reachable) {
+            FrameState frame = frames.get(handle);
+            if (frame != null && dereferencedSlot(handle.getInstruction(), frame, cpg) != null) {
+                expanded.add(handle);
+            }
+        }
+        List<DerefCandidate> candidates = findDereferenceRisks(ctx, expanded);
+        List<DerefCandidate> anchored = new ArrayList<>();
+        for (DerefCandidate candidate : candidates) {
+            anchored.add(candidate.withChangeAnchored(impact.isAnchored(ctx, detail, candidate)));
+        }
+        return anchored;
+    }
+
+    private List<InstructionHandle> findNullSourceHandles(MethodContext ctx,
+                                                          Map<InstructionHandle, FrameState> frames,
+                                                          FrameState derefFrame,
+                                                          String canonicalValueId) {
+        if (canonicalValueId == null || ctx.getInstructionList() == null) return List.of();
+        ConstantPoolGen cpg = ctx.getCpg();
+        List<InstructionHandle> sources = new ArrayList<>();
+        for (InstructionHandle handle : ctx.getInstructionList().getInstructionHandles()) {
+            FrameState state = frames.get(handle);
+            if (state == null) continue;
+            Instruction inst = handle.getInstruction();
+            if (valueIdMatchesFieldRead(inst, state, cpg, derefFrame, canonicalValueId)) {
+                sources.add(handle);
+                continue;
+            }
+            String producedId = instructionId(ctx, handle);
+            if (canonicalValueId.equals(derefFrame.canonicalValueId(producedId))
+                    && producesNullableReference(inst, cpg)) {
+                sources.add(handle);
+                continue;
+            }
+            if (isNullComparison(inst)) {
+                for (StackSlot slot : state.stack) {
+                    if (slot.valueId() != null
+                            && canonicalValueId.equals(derefFrame.canonicalValueId(slot.valueId()))) {
+                        sources.add(handle);
+                        break;
+                    }
+                }
+            }
+        }
+        return sources;
+    }
+
+    private static String instructionId(MethodContext ctx, InstructionHandle handle) {
+        return ctx.getSignature() + "@" + handle.getPosition();
+    }
+
+    private static boolean producesNullableReference(Instruction inst, ConstantPoolGen cpg) {
+        if (inst instanceof ACONST_NULL || inst instanceof GETFIELD
+                || inst instanceof GETSTATIC || inst instanceof AALOAD) {
+            return true;
+        }
+        return inst instanceof InvokeInstruction invoke
+                && !Type.VOID.equals(invoke.getReturnType(cpg));
+    }
+
+    private boolean valueIdMatchesFieldRead(Instruction inst,
+                                            FrameState state,
+                                            ConstantPoolGen cpg,
+                                            FrameState derefFrame,
+                                            String canonicalValueId) {
+        if (inst instanceof GETSTATIC gs) {
+            String fieldId = staticFieldValueId(derefFrame, gs.getClassName(cpg), gs.getFieldName(cpg));
+            return canonicalValueId.equals(derefFrame.canonicalValueId(fieldId));
+        }
+        if (inst instanceof GETFIELD gf && !state.stack.isEmpty()) {
+            String receiverId = state.stack.get(state.stack.size() - 1).valueId();
+            String fieldId = fieldValueId(state, receiverId, gf.getClassName(cpg), gf.getFieldName(cpg));
+            return fieldId != null && canonicalValueId.equals(derefFrame.canonicalValueId(fieldId));
+        }
+        return false;
+    }
+
+    private static boolean isNullComparison(Instruction inst) {
+        return inst instanceof IFNULL || inst instanceof IFNONNULL
+                || inst instanceof IF_ACMPEQ || inst instanceof IF_ACMPNE;
+    }
+
+    private List<InstructionHandle> findDerefHandles(MethodContext ctx,
+                                                    Map<InstructionHandle, FrameState> frames,
+                                                    FrameState derefFrame,
+                                                    String canonicalValueId) {
+        if (canonicalValueId == null || ctx.getInstructionList() == null) return List.of();
+        ConstantPoolGen cpg = ctx.getCpg();
+        List<InstructionHandle> handles = new ArrayList<>();
+        for (InstructionHandle handle : ctx.getInstructionList().getInstructionHandles()) {
+            FrameState frame = frames.get(handle);
+            if (frame == null) continue;
+            StackSlot slot = dereferencedSlot(handle.getInstruction(), frame, cpg);
+            if (slot != null && slot.valueId() != null
+                    && canonicalValueId.equals(derefFrame.canonicalValueId(slot.valueId()))) {
+                handles.add(handle);
+            }
+        }
+        return handles;
+    }
+
+    private List<InstructionHandle> findDoomedHandles(MethodContext ctx,
+                                                      Map<InstructionHandle, FrameState> frames,
+                                                      FrameState derefFrame,
+                                                      String canonicalValueId,
+                                                      UnconditionalDerefAnalyzer derefAnalyzer) {
+        if (canonicalValueId == null || ctx.getInstructionList() == null) return List.of();
+        List<InstructionHandle> handles = new ArrayList<>();
+        for (InstructionHandle handle : ctx.getInstructionList().getInstructionHandles()) {
+            FrameState frame = frames.get(handle);
+            if (frame == null) continue;
+            boolean knownNull = frame.valueFacts.entrySet().stream()
+                    .anyMatch(entry -> canonicalValueId.equals(derefFrame.canonicalValueId(entry.getKey()))
+                            && isNullOriginState(entry.getValue()));
+            if (knownNull && derefAnalyzer.isUnconditionallyDereferenced(handle, canonicalValueId)) {
+                handles.add(handle);
+            }
+        }
+        return handles;
+    }
+
+    private static boolean isNullOriginState(NullState state) {
+        return state.isDefinitelyNull()
+                || state instanceof MaybeNull
+                || state instanceof FromCall
+                || state instanceof FromField
+                || state instanceof FromStaticField
+                || state instanceof NullState.FromLibraryNullable
+                || (state instanceof NullState.ExceptionValue exception
+                    && isNullOriginState(exception.delegate()));
+    }
+
+    private static List<InstructionHandle> prunePostDominated(List<InstructionHandle> handles,
+                                                              UnconditionalDerefAnalyzer analyzer) {
+        List<InstructionHandle> result = new ArrayList<>();
+        for (InstructionHandle handle : handles) {
+            boolean redundant = handles.stream()
+                    .anyMatch(other -> analyzer.isStrictlyPostDominatedBy(handle, other));
+            if (!redundant) result.add(handle);
+        }
+        return result;
+    }
+
+    /** 编译器为 try-with-resources 生成的 close()/addSuppressed() 前置判空不应作为冗余检查报告。 */
+    private boolean isGeneratedCloseCheck(MethodContext ctx, InstructionHandle handle) {
+        Instruction inst = handle.getInstruction();
+        if (!(inst instanceof IFNULL || inst instanceof IFNONNULL
+                || inst instanceof IF_ACMPEQ || inst instanceof IF_ACMPNE)) return false;
+        ConstantPoolGen cpg = ctx.getCpg();
+        InstructionHandle current = handle.getNext();
+        for (int i = 0; i < 12 && current != null; i++, current = current.getNext()) {
+            Instruction candidate = current.getInstruction();
+            if (!(candidate instanceof InvokeInstruction invoke)) continue;
+            String owner = invoke.getClassName(cpg);
+            String name = invoke.getMethodName(cpg);
+            if ("close".equals(name)
+                    && ("java.lang.AutoCloseable".equals(owner) || "java.io.Closeable".equals(owner))) {
+                return true;
+            }
+            if ("addSuppressed".equals(name) && isThrowable(owner)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isThrowable(String owner) {
+        if ("java.lang.Throwable".equals(owner)) return true;
+        return callGraph != null && callGraph.isSubtypeOf(owner, "java.lang.Throwable");
     }
 
     /** 与 null 已知状态矛盾的比较，对应 FindBugs 的 RCN_* 模式。 */
@@ -1185,11 +2283,12 @@ public class IntraProceduralNullAnalyzer {
         for (InstructionHandle ih : changedHandles) {
             FrameState frame = frames.get(ih);
             if (frame == null) continue;
+            if (isGeneratedCloseCheck(ctx, ih)) continue;
             Instruction inst = ih.getInstruction();
             String kind = null;
             if (inst instanceof IFNULL || inst instanceof IFNONNULL) {
                 NullState state = frame.peek(0).state();
-                if (state instanceof DefiniteNull) {
+                if (state.isDefinitelyNull()) {
                     kind = "NULL_VALUE";
                 } else if (state.isDefinitelyNonNull()) {
                     kind = state.wouldHaveBeenAKaboom() ? "WOULD_HAVE_BEEN_A_NPE" : "NONNULL_VALUE";
@@ -1197,10 +2296,10 @@ public class IntraProceduralNullAnalyzer {
             } else if (inst instanceof IF_ACMPEQ || inst instanceof IF_ACMPNE) {
                 StackSlot left = frame.peek(1);
                 StackSlot right = frame.peek(0);
-                boolean involvesNull = left.state() instanceof DefiniteNull
-                        || right.state() instanceof DefiniteNull;
-                if (involvesNull && knownReferenceEquality(left, right) != null) {
-                    kind = left.state() instanceof DefiniteNull && right.state() instanceof DefiniteNull
+                boolean involvesNull = left.state().isDefinitelyNull()
+                        || right.state().isDefinitelyNull();
+                if (involvesNull && knownReferenceEquality(frame, left, right) != null) {
+                    kind = left.state().isDefinitelyNull() && right.state().isDefinitelyNull()
                             ? "TWO_NULL_VALUES" : "NULL_AND_NONNULL";
                 }
             }
@@ -1245,7 +2344,7 @@ public class IntraProceduralNullAnalyzer {
                     String owner = field.getClassName(cpg);
                     String name = field.getName(cpg);
                     String descriptor = field.getSignature(cpg);
-                    CallGraphBuilder.FieldDeclaration declaration =
+                    ClassRepository.FieldDeclaration declaration =
                             callGraph.getFieldDeclaration(owner, name, descriptor).orElse(null);
                     if (declaration != null && NullnessAnnotations.hasNonNullFieldContract(
                             declaration.field(), declaration.declaringClass(), declaration.packageNullMarked())) {
@@ -1255,9 +2354,8 @@ public class IntraProceduralNullAnalyzer {
             } else if (inst instanceof InvokeInstruction invoke) {
                 MethodSignature callee = new MethodSignature(
                         invoke.getClassName(cpg), invoke.getMethodName(cpg), invoke.getSignature(cpg));
-                List<MethodContext> targets = inst instanceof INVOKEVIRTUAL || inst instanceof INVOKEINTERFACE
-                        ? callGraph.getPotentialCallees(callee)
-                        : Optional.ofNullable(callGraph.getMethodContext(callee)).stream().toList();
+                List<MethodContext> targets = callTargets(ctx.getSignature(), callee,
+                        inst instanceof INVOKEVIRTUAL || inst instanceof INVOKEINTERFACE);
                 Type[] argumentTypes = invoke.getArgumentTypes(cpg);
                 for (int i = 0; i < argumentTypes.length; i++) {
                     if (!(argumentTypes[i] instanceof ReferenceType)) continue;
@@ -1299,9 +2397,8 @@ public class IntraProceduralNullAnalyzer {
 
             MethodSignature callee = new MethodSignature(
                     invoke.getClassName(cpg), invoke.getMethodName(cpg), invoke.getSignature(cpg));
-            List<MethodContext> targets = inst instanceof INVOKEVIRTUAL || inst instanceof INVOKEINTERFACE
-                    ? callGraph.getPotentialCallees(callee)
-                    : Optional.ofNullable(callGraph.getMethodContext(callee)).stream().toList();
+            List<MethodContext> targets = callTargets(ctx.getSignature(), callee,
+                    inst instanceof INVOKEVIRTUAL || inst instanceof INVOKEINTERFACE);
             if (targets.isEmpty()) continue;
 
             Type[] argumentTypes = invoke.getArgumentTypes(cpg);
@@ -1496,7 +2593,22 @@ public class IntraProceduralNullAnalyzer {
                 || className.equals("com.google.common.base.Optional");
     }
 
-    private boolean isInsideNullCatch(MethodContext ctx, InstructionHandle handle) {
+    boolean isInsideExplicitNullCatch(MethodContext ctx, InstructionHandle handle) {
+        int position = handle.getPosition();
+        for (CodeExceptionGen handler : ctx.getMethodGen().getExceptionHandlers()) {
+            ObjectType catchType = handler.getCatchType();
+            if (catchType == null
+                    || !"java.lang.NullPointerException".equals(catchType.getClassName())) {
+                continue;
+            }
+            int start = handler.getStartPC().getPosition();
+            int end = handler.getEndPC().getPosition();
+            if (position >= start && position <= end) return true;
+        }
+        return false;
+    }
+
+    boolean isInsideNullCatch(MethodContext ctx, InstructionHandle handle) {
         int position = handle.getPosition();
         for (CodeExceptionGen handler : ctx.getMethodGen().getExceptionHandlers()) {
             ObjectType catchType = handler.getCatchType();
@@ -1563,11 +2675,6 @@ public class IntraProceduralNullAnalyzer {
         return null;
     }
 
-    private NullState extractDereferencedState(Instruction inst, FrameState frame, ConstantPoolGen cpg) {
-        StackSlot slot = dereferencedSlot(inst, frame, cpg);
-        return slot == null ? null : slot.state();
-    }
-
     /**
      * 辅助方法：提取调用指令中第 paramIndex 个形参对应的实参 NullState。
      */
@@ -1599,7 +2706,13 @@ public class IntraProceduralNullAnalyzer {
             if (ih.getInstruction() instanceof ARETURN) {
                 FrameState frame = frames.get(ih);
                 if (frame != null) {
-                    NullState retVal = frame.peek(0).state();
+                    StackSlot slot = frame.peek(0);
+                    LambdaBinding binding = slot.valueId() == null
+                            ? null : frame.lambdaBindings.get(slot.valueId());
+                    NullState retVal = binding == null
+                            ? slot.state()
+                            : new NullState.FromLambda(binding.implementation(),
+                                    binding.captures().stream().map(StackSlot::state).toList());
                     combined = (combined == null) ? retVal : NullState.join(combined, retVal);
                 }
             }
@@ -1625,9 +2738,9 @@ public class IntraProceduralNullAnalyzer {
             return true;
         }
         if (callGraph == null) return false;
-        List<CallGraphBuilder.MethodDeclaration> inherited =
+        List<ClassRepository.MethodDeclaration> inherited =
                 callGraph.getInheritedMethodDeclarations(context.getSignature());
-        for (CallGraphBuilder.MethodDeclaration declaration : inherited) {
+        for (ClassRepository.MethodDeclaration declaration : inherited) {
             if (NullnessAnnotations.hasNullableParameterContract(declaration.method(), parameterIndex)) {
                 return false;
             }
@@ -1644,7 +2757,7 @@ public class IntraProceduralNullAnalyzer {
             return true;
         }
         if (callGraph == null) return false;
-        List<CallGraphBuilder.MethodDeclaration> inherited =
+        List<ClassRepository.MethodDeclaration> inherited =
                 callGraph.getInheritedMethodDeclarations(context.getSignature());
         if (inherited.stream().anyMatch(declaration ->
                 NullnessAnnotations.hasNullableReturnContract(declaration.method()))) {

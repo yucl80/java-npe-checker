@@ -1,0 +1,39 @@
+# CODEBUDDY.md This file provides guidance to CodeBuddy when working with code in this repository.
+
+## Commands
+
+### Build & Verify
+- `mvn clean verify` — Primary validation gate: compiles main/test sources and runs the full JUnit 5 regression suite. Java 17 compile target, verified on Temurin JDK 25.0.5.1. No separate lint plugin is configured; `verify` is the check.
+- `mvn test-compile` — Compiles main and test sources without running tests; needed before invoking the CLI directly via `java -cp`.
+
+### Run Tests
+- `mvn test` — Runs all tests through Maven Surefire 3.5.2.
+- `mvn test -Dtest=NpeCheckerMainTest` — Runs a single test class. Append `#methodName` to run one method, e.g. `-Dtest=NpeCheckerMainTest#someMethod`. Wildcards work too, e.g. `-Dtest='Npe*Test'`.
+
+### Classpath & CLI
+- `mvn dependency:build-classpath -Dmdep.outputFile=/dev/stdout -q` — Prints the runtime classpath; combine with `target/classes` when launching the CLI with `java`.
+- `java -cp "target/classes:$(mvn dependency:build-classpath -Dmdep.outputFile=/dev/stdout -q)" com.npechecker.NpeCheckerMain --classes target/test-classes --changes "com.npechecker.demo.SampleTarget:24,28,35,39,40"` — Runs analysis against explicit changed lines.
+- Replace `--changes` with `--diff changes.diff` (from `git diff HEAD~1 > changes.diff`) to consume a standard git diff.
+- `--call-edges call-edges.json` supplies external caller→callee edges (`{"edges":[...]}`); without it, cross-method backtracing warns and is incomplete.
+- `--format json` or `--format sarif` selects structured output (report to stdout, progress to stderr); default is `text`. SARIF only includes non-safe conclusions.
+- `--fail-on-risk` for CI: exit 2 on CONFIRMED_NPE/POTENTIAL_NPE, exit 3 when no changed line maps to a method. `--fail-on-unvalidated` additionally fails on UNVALIDATED_INPUT. `--baseline <dir|jar>` enables change attribution. `--no-change-anchor` disables change-line anchoring. `--help`/`-h` prints usage. Argument errors exit 1.
+
+## Architecture
+
+**Stack & goal.** A standalone incremental NPE static analyzer built on Apache BCEL 6.10.0 (bytecode parsing and `InstructionHandle`-level CFG), targeting Java 17 bytecode and verified on Java 25 runtime. It analyzes only *changed methods*, but a finding's root cause may lie in an unchanged callee. There is no framework or linter plugin beyond Maven compiler/Surefire; `NpeCheckerMain` owns CLI parsing, pipeline orchestration, and exit codes.
+
+**Pipeline (see `NpeCheckerMain.run`).** Four broad steps:
+
+1. *Indexing & edges.* `CallGraphBuilder` (the concrete `ClassRepository`) scans `--classes` (directory or JAR), indexing methods, inheritance, fields, field writes, and caller relationships. External edges come from a `CallEdgeProvider` (`JsonCallEdgeProvider` → `CallEdgeInput`), applied via `applyCallEdges`, which uses `CallSiteResolver` to locate the actual invoke instruction in each caller's bytecode. Unresolvable edges are warned and excluded from tracing; type mismatches are warned. Production never builds a call graph via CHA — virtual call targets come *only* from external edges. `BytecodeCallEdgeExtractor` in `src/test` is a test-only tool that generates edges from bytecode for test fixtures.
+
+2. *Changed-method resolution.* `GitDiffParser` parses a standard git diff into added/modified/deleted lines and new-file markers; `ChangedMethodResolver` maps them to `ChangedMethodDetail` using class `LineNumberTable`. Added/modified lines map to the containing method; pure deletions match a new-version method by full JVM descriptor (or are skipped if absent); new files include every method; missing `LineNumberTable` degrades to method-level location (`line=null`, accuracy `METHOD`). `--changes "Class:line1,line2"` bypasses diff parsing via `DiffResult.fromLines`.
+
+3. *Analysis.* `analyzeRisks` runs per changed method. `IntraProceduralNullAnalyzer` (the largest class, ~108 KB) performs worklist dataflow over the BCEL CFG with a `NullState` abstract domain: branch refinement for `IFNULL`/`IFNONNULL`/`IF_ACMP*`/`instanceof`, exception-handler edges, array element tracking, nested field paths (`a.b.c`), `Objects.isNull/nonNull` guards, and `FrameState.valueOrigins` provenance. It yields `DerefCandidate`, redundant-check, and contract-violation candidates. `InterProceduralBackwardTracer` traces null origins across methods, using `MethodEffectAnalyzer` to compute `MethodEffectSummary` on demand (cached by `MethodSignature`, with call-cycle detection), `NullnessSummaryDatabase` for nullable returns / always-dereferenced parameters, and `NullnessAnnotations` for `@Nullable`/`@NonNull`, JSpecify `@NullMarked`/`@NullUnmarked`, type-use annotations, and package defaults. Explicit `@Nullable` wins over nonnull defaults. `UnconditionalDerefAnalyzer` supplies must-reach/post-dominator evidence. Because external edges carry no `callSiteLine`, multiple matching call sites are analyzed in bytecode order and the first one yielding `DefiniteNull` becomes the root cause.
+
+4. *Attribution, suppression, reporting.* Optional `--baseline` runs the same analysis on a baseline class set and `RiskDiffer` marks findings as introduced/pre-existing/eliminated. `SuppressionChecker` drops findings suppressed by `@SuppressFBWarnings`/`@SuppressWarnings` (by rule ID, `NP`/`RCN`/`ALL` category, or verdict name). `NpeRiskReporter` renders text, JSON, or SARIF 2.1.0.
+
+**Finding model.** `NpeRisk` is a record with `FindingType` either `DEFINITE_NPE` (core) or `EXTENDED`. `DefiniteNullDereferenceDetector.isCoreFinding` is the gate. A core finding pairs one dereference point with one `RootCause`, each carrying a structured `Location` (file, class, method, line, accuracy) and canonical rule ID `NP_DEFINITE_NULL_DEREFERENCE`. `RootCause.Kind` values cover `NULL_LITERAL_ASSIGNMENT`, `FIELD_NEVER_INITIALIZED`, `FIELD_SET_TO_NULL`, `NULL_RETURN_FROM_CALLEE`, `NULL_ARGUMENT_FROM_CALLER`; `RootCause.fromTrace` prefers a structured `RootCauseHint` from `MethodEffectSummary`, falling back to trace-text parsing. `DefiniteNull` dereferences always produce core findings; `MaybeNull` is promoted only when the dereference is reached on all normal paths and the origin is verifiable (`FromCall`/`FromField`/`FromStaticField` with a `NULL_ROOT` and no `SAFE` competing path). Otherwise it stays `POTENTIAL_NPE`. `RiskVerdict` values: `CONFIRMED_NPE`, `POTENTIAL_NPE`, `UNVALIDATED_INPUT`, `REDUNDANT_NULL_CHECK`, `CONTRACT_VIOLATION`, `SAFE`. Extended findings keep `trace` and evidence fields without the dual-location requirement, covering FindBugs/SpotBugs-aligned patterns (`NP_GUARANTEED_DEREF`, `NP_NULL_ON_SOME_PATH_*`, `RCN_*`, contract violations, etc.); `UNVALIDATED_INPUT` is non-failing by default.
+
+**Package layout.** `com.npechecker`: entry point. `callgraph`: `ClassRepository`/`CallGraphBuilder` (index), call-edge model/provider, `CallSiteResolver`. `diff`: `GitDiffParser`, `ChangedMethodResolver`, `DiffMapper`, `RiskDiffer`. `analysis`: the dataflow and interprocedural engines, annotation handling, summaries, suppression, and `DefiniteNullDereferenceDetector`. `model`: `NullState`, `NpeRisk`, `RootCause`, `Location`, `MethodSignature` (with `MethodContext`/`CallSite`), `RiskEvidence`, `WarningProperty`. `report`: `NpeRiskReporter`.
+
+**Tests & docs.** `src/test/java` covers dataflow branch/alias refinement, annotation contracts, nested objects, diff mapping, call-edge validation, and CLI/JSON/SARIF output; annotation fixtures live under `javax/annotation`, `org/jspecify/annotations`, and `edu/umd/cs/findbugs/annotations`. Reference docs: `README.md` (usage and CLI examples), `REQUIREMENTS.md` (confirmed requirements), `DESIGN.md` (module mapping and JSON schema), `IMPLEMENTATION_PLAN.md`, and `SPOTBUGS_*.md` (research/alignment plans for FindBugs-compatible verdicts and rule IDs).

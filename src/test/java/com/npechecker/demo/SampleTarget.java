@@ -24,6 +24,10 @@ public class SampleTarget {
         return s.length(); // 变更点1：未判空，且上游传入 null -> CONFIRMED_NPE
     }
 
+    public int processRiskyParam(String s, String unused) {
+        return s.length();
+    }
+
     public int processSafeParam(String s) {
         return s.length(); // 变更点2：上游传入非空 -> SAFE
     }

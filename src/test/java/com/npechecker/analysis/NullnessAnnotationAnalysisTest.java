@@ -4,6 +4,7 @@ import com.npechecker.analysis.nullmarked.NullMarkedFixture;
 import com.npechecker.analysis.nullmarked.NullUnmarkedFixture;
 import com.npechecker.analysis.parammarked.ParameterDefaultFixture;
 import com.npechecker.analysis.IntraProceduralNullAnalyzer.DerefCandidate;
+import com.npechecker.callgraph.BytecodeCallEdgeExtractor;
 import com.npechecker.callgraph.CallGraphBuilder;
 import com.npechecker.model.MethodSignature.MethodContext;
 import com.npechecker.model.NullState;
@@ -31,8 +32,7 @@ class NullnessAnnotationAnalysisTest {
     static void setUp() throws Exception {
         Path testClasses = Path.of(NullnessAnnotationAnalysisTest.class
                 .getProtectionDomain().getCodeSource().getLocation().toURI());
-        callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         analyzer = new IntraProceduralNullAnalyzer(callGraph);
         tracer = new InterProceduralBackwardTracer(callGraph, analyzer, 8);
     }

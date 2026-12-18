@@ -1,0 +1,13 @@
+id	fixture	method	expected_verdict	expected_rule	note
+B01	ImprovementFixture	changedNullLiteral	CONFIRMED_NPE	NP_DEFINITE_NULL_DEREFERENCE	局部变量确定为 null 后解引用
+B02	ImprovementFixture	twoBranches	POTENTIAL_NPE	NP_NULL_ON_SOME_PATH	条件分支中的空值来源
+B03	ImprovementFixture	readUnknownField	UNVALIDATED_INPUT	NP_NULL_ON_SOME_PATH	未知注解字段
+B04	ImprovementFixture	mapGetUnguarded	POTENTIAL_NPE	NP_NULL_ON_SOME_PATH	Map.get 无 containsKey 保护
+B05	ImprovementFixture	mapGetGuarded	SAFE	NP_GUARANTEED_DEREF	containsKey 保护后的 get
+B06	ImprovementFixture	optionalGetGuarded	SAFE	NP_GUARANTEED_DEREF	isPresent 保护后的 get
+B07	ImprovementFixture	getPropertyThenDeref	POTENTIAL_NPE	NP_NULL_ON_SOME_PATH	Properties.getProperty 返回值
+B08	ImprovementFixture	callInitializeThenDeref	SAFE	NP_GUARANTEED_DEREF	EnsuresNonNull 调用后契约
+B09	HelperInitHolder	readHelperInitialized	SAFE	NP_GUARANTEED_DEREF	构造器调用 helper 初始化
+B10	ImprovementFixture	writeVersionedFieldTwice	SAFE	NP_GUARANTEED_DEREF	字段最终写入为非空
+B11	ImprovementFixture	directDeref	CONFIRMED_NPE	NP_DEFINITE_NULL_DEREFERENCE	未注解形参直接解引用
+B12	SampleTarget	processRiskyParam	CONFIRMED_NPE	NP_DEFINITE_NULL_DEREFERENCE	跨函数不可信参数

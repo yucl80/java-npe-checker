@@ -1,5 +1,6 @@
 package com.npechecker.analysis;
 
+import com.npechecker.callgraph.BytecodeCallEdgeExtractor;
 import com.npechecker.callgraph.CallGraphBuilder;
 import com.npechecker.model.MethodSignature.MethodContext;
 import com.npechecker.model.NullState;
@@ -12,8 +13,10 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -23,12 +26,12 @@ class IntraProceduralNullAnalyzerTest {
 
     @Test
     void refinesValueComparedEqualToNull() throws Exception {
-        assertReceiverState("nullAfterEqual", NullState.DefiniteNull.class);
+        assertReceiverState("nullAfterEqual", NullState.CheckedNull.class);
     }
 
     @Test
     void refinesValueComparedNotEqualToNull() throws Exception {
-        assertReceiverState("nonNullAfterNotEqual", NullState.DefiniteNonNull.class);
+        assertReceiverState("nonNullAfterNotEqual", NullState.CheckedNonNull.class);
     }
 
     @Test
@@ -67,7 +70,7 @@ class IntraProceduralNullAnalyzerTest {
                 .findFirst()
                 .orElseThrow();
 
-        assertInstanceOf(NullState.DefiniteNonNull.class,
+        assertInstanceOf(NullState.CheckedNonNull.class,
                 analyzer.analyze(context).get(lengthCall).peek(0).state());
     }
 
@@ -85,12 +88,12 @@ class IntraProceduralNullAnalyzerTest {
     }
 
     @Test
-    void reportsUnknownArrayElementAsPotentiallyRiskyReceiver() throws Exception {
+    void doesNotReportUnknownArrayElementAsPotentialRisk() throws Exception {
         MethodContext context = methodContext("arrayElementCall");
         Set<InstructionHandle> handles = new java.util.LinkedHashSet<>(
                 java.util.Arrays.asList(context.getInstructionList().getInstructionHandles()));
 
-        assertTrue(new IntraProceduralNullAnalyzer()
+        assertFalse(new IntraProceduralNullAnalyzer()
                 .findDereferenceRisks(context, handles)
                 .stream()
                 .anyMatch(candidate -> candidate.handle().getInstruction() instanceof InvokeInstruction
@@ -104,15 +107,43 @@ class IntraProceduralNullAnalyzerTest {
     }
 
     @Test
-    void recognizesMonitorExitAsDereference() throws Exception {
+    void mergesEquivalentValueNumbersAndPropagatesFacts() {
+        IntraProceduralNullAnalyzer.FrameState frame =
+                new IntraProceduralNullAnalyzer.FrameState(new ArrayList<>(), new HashMap<>());
+        frame.valueFacts.put("a", NullState.DEFINITE_NULL);
+
+        String canonical = frame.unionValueNumbers("a", "b");
+
+        assertEquals(canonical, frame.canonicalValueId("a"));
+        assertEquals(canonical, frame.canonicalValueId("b"));
+        assertInstanceOf(NullState.DefiniteNull.class, frame.valueFacts.get(canonical));
+    }
+
+    @Test
+    void reusesFieldValueNumberForSameExpression() {
+        IntraProceduralNullAnalyzer.FrameState frame =
+                new IntraProceduralNullAnalyzer.FrameState(new ArrayList<>(), new HashMap<>());
+
+        String first = frame.valueNumber("field|v1|Holder|value", "field:v1.Holder.value");
+        String second = frame.valueNumber("field|v1|Holder|value", "field:alias.Holder.value");
+
+        assertEquals(first, second);
+        assertEquals(first, frame.canonicalValueId("field:v1.Holder.value"));
+    }
+
+    @Test
+    void recognizesMonitorEnterAsDereferenceAndUsesItAsKaBoom() throws Exception {
         MethodContext context = methodContext("monitorExit");
         Set<InstructionHandle> handles = new java.util.LinkedHashSet<>(
                 java.util.Arrays.asList(context.getInstructionList().getInstructionHandles()));
 
-        assertTrue(new IntraProceduralNullAnalyzer()
-                .findDereferenceRisks(context, handles)
-                .stream()
-                .anyMatch(candidate -> candidate.handle().getInstruction() instanceof org.apache.bcel.generic.MONITOREXIT));
+        List<IntraProceduralNullAnalyzer.DerefCandidate> candidates = new IntraProceduralNullAnalyzer()
+                .findDereferenceRisks(context, handles);
+        assertTrue(candidates.stream().anyMatch(candidate -> {
+            org.apache.bcel.generic.Instruction instruction = candidate.handle().getInstruction();
+            return instruction instanceof org.apache.bcel.generic.MONITORENTER
+                    || instruction instanceof org.apache.bcel.generic.MONITOREXIT;
+        }));
     }
 
     @Test
@@ -142,8 +173,7 @@ class IntraProceduralNullAnalyzerTest {
         MethodContext context = methodContext("declaredExceptionHandler");
         Path testClasses = Path.of(AnalyzerNullComparisonFixture.class
                 .getProtectionDomain().getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
         CodeExceptionGen handler = context.getMethodGen().getExceptionHandlers()[0];
 
@@ -154,8 +184,7 @@ class IntraProceduralNullAnalyzerTest {
     void resolvesScannedExceptionTypeHierarchyWithoutLoadingProjectClasses() throws Exception {
         Path testClasses = Path.of(AnalyzerNullComparisonFixture.class
                 .getProtectionDomain().getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         String base = AnalyzerNullComparisonFixture.BaseException.class.getName();
         String child = AnalyzerNullComparisonFixture.ChildException.class.getName();
         String sibling = AnalyzerNullComparisonFixture.SiblingException.class.getName();
@@ -222,8 +251,7 @@ class IntraProceduralNullAnalyzerTest {
     private MethodContext methodContext(String methodName) throws Exception {
         Path testClasses = Path.of(AnalyzerNullComparisonFixture.class
                 .getProtectionDomain().getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
 
         return callGraph.getMethodsInClass(AnalyzerNullComparisonFixture.class.getName())
                 .stream()

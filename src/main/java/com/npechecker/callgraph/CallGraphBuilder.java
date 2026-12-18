@@ -1,6 +1,7 @@
 package com.npechecker.callgraph;
 
 import com.npechecker.analysis.NullnessAnnotations;
+import com.npechecker.analysis.TypeFrame;
 import com.npechecker.model.MethodSignature;
 import com.npechecker.model.MethodSignature.CallSite;
 import com.npechecker.model.MethodSignature.MethodContext;
@@ -21,18 +22,14 @@ import java.util.jar.JarFile;
 /**
  * 第 1 步：基于 Apache BCEL 构建函数调用链（含反向调用图、CHA 多态解析及字段写入索引）。
  */
-public class CallGraphBuilder {
-
-    public record FieldWriteSite(MethodSignature method, InstructionHandle putFieldHandle, int lineNumber) {}
-    public record FieldDeclaration(Field field, JavaClass declaringClass, boolean packageNullMarked) {}
-    public record MethodDeclaration(Method method,
-                                    JavaClass declaringClass,
-                                    boolean packageNullMarked,
-                                    boolean packageParametersNonNull) {}
+public class CallGraphBuilder implements ClassRepository {
 
     private final Map<MethodSignature, MethodContext> methodContexts = new LinkedHashMap<>();
     private final Map<String, List<MethodContext>> methodsByClass = new HashMap<>();
     private final Map<MethodSignature, List<CallSite>> reverseCallGraph = new HashMap<>();
+    private final Map<MethodSignature, Set<MethodSignature>> externalCallees = new HashMap<>();
+    private final List<CallEdge> unresolvedCallEdges = new ArrayList<>();
+    private final List<String> typeMismatchWarnings = new ArrayList<>();
     private final Map<String, List<FieldWriteSite>> fieldWriteSites = new HashMap<>();
     private final Map<String, List<FieldWriteSite>> staticFieldWriteSites = new HashMap<>();
     private final Map<String, Set<String>> classHierarchy = new HashMap<>();
@@ -102,9 +99,9 @@ public class CallGraphBuilder {
             registerMethods(jc, packageNullMarked, packageParametersNonNull);
         }
 
-        // 第二遍：扫描指令，建立反向调用边与字段写入索引
+        // 第二遍：仅扫描字段写入点；调用边由外部模块提供
         for (MethodContext ctx : methodContexts.values()) {
-            indexMethodInstructions(ctx);
+            indexFieldWrites(ctx);
         }
     }
 
@@ -168,30 +165,14 @@ public class CallGraphBuilder {
         return false;
     }
 
-    private void indexMethodInstructions(MethodContext ctx) {
+    private void indexFieldWrites(MethodContext ctx) {
         ConstantPoolGen cpg = ctx.getCpg();
         InstructionList il = ctx.getInstructionList();
         for (InstructionHandle ih : il.getInstructionHandles()) {
             Instruction inst = ih.getInstruction();
             int line = ctx.getLineNumber(ih);
 
-            if (inst instanceof InvokeInstruction invoke) {
-                String targetClass = invoke.getClassName(cpg);
-                String targetMethod = invoke.getMethodName(cpg);
-                String targetDesc = invoke.getSignature(cpg);
-                MethodSignature directCallee = new MethodSignature(targetClass, targetMethod, targetDesc);
-                CallSite site = new CallSite(ctx.getSignature(), ih, line);
-
-                reverseCallGraph.computeIfAbsent(directCallee, k -> new ArrayList<>()).add(site);
-
-                // CHA 展开：若为虚方法或接口方法，同时关联已知子类的实现方法
-                if (inst instanceof INVOKEVIRTUAL || inst instanceof INVOKEINTERFACE) {
-                    for (MethodContext implementation : getPotentialCallees(directCallee)) {
-                        reverseCallGraph.computeIfAbsent(implementation.getSignature(), k -> new ArrayList<>())
-                                .add(site);
-                    }
-                }
-            } else if (inst instanceof PUTFIELD putField) {
+            if (inst instanceof PUTFIELD putField) {
                 String fieldKey = putField.getClassName(cpg) + "." + putField.getFieldName(cpg);
                 fieldWriteSites
                         .computeIfAbsent(fieldKey, k -> new ArrayList<>())
@@ -219,6 +200,69 @@ public class CallGraphBuilder {
             }
         }
         return result;
+    }
+
+    /**
+     * 应用外部提供的调用边。调用点从 caller 字节码中按 callee 签名定位。
+     *
+     * @return 成功定位到的调用点数量
+     */
+    public int applyCallEdges(CallEdgeInput input) {
+        unresolvedCallEdges.clear();
+        typeMismatchWarnings.clear();
+        int resolved = 0;
+        for (CallEdge edge : input.edges()) {
+            MethodSignature callerSig = edge.caller();
+            MethodSignature calleeSig = edge.callee();
+            externalCallees.computeIfAbsent(callerSig, k -> new LinkedHashSet<>()).add(calleeSig);
+
+            List<CallSiteResolver.ResolvedCallSite> sites = CallSiteResolver.resolve(this, edge);
+            if (sites.isEmpty()) {
+                unresolvedCallEdges.add(edge);
+            }
+            for (CallSiteResolver.ResolvedCallSite resolvedSite : sites) {
+                reverseCallGraph.computeIfAbsent(calleeSig, k -> new ArrayList<>())
+                        .add(resolvedSite.callSite());
+                if (!resolvedSite.invokedSignature().equals(calleeSig)) {
+                    reverseCallGraph.computeIfAbsent(resolvedSite.invokedSignature(), k -> new ArrayList<>())
+                            .add(resolvedSite.callSite());
+                }
+                if (TypeFrame.typeMismatch(resolvedSite.invokedSignature().getClassName(),
+                        calleeSig.getClassName())) {
+                    typeMismatchWarnings.add("TYPE_MISMATCH: " + callerSig + " -> " + calleeSig
+                            + " (receiver declared as " + resolvedSite.invokedSignature().getClassName() + ")");
+                }
+                resolved++;
+            }
+        }
+        return resolved;
+    }
+
+    public List<CallEdge> getUnresolvedCallEdges() {
+        return List.copyOf(unresolvedCallEdges);
+    }
+
+    public List<String> getTypeMismatchWarnings() {
+        return List.copyOf(typeMismatchWarnings);
+    }
+
+    public boolean isSubtypeOf(String subtype, String supertype) {
+        return isSubtype(subtype, supertype);
+    }
+
+    public Set<MethodSignature> getExternalCallees(MethodSignature caller) {
+        return Set.copyOf(externalCallees.getOrDefault(caller, Set.of()));
+    }
+
+    /** 按调用点目标的方法名与描述符筛选外部边给出的 callee，避免生产分析自行做 CHA 展开。 */
+    public List<MethodContext> getExternalCalleeContexts(MethodSignature caller,
+                                                          MethodSignature invokedTarget) {
+        return externalCallees.getOrDefault(caller, Set.of()).stream()
+                .filter(signature -> signature.getMethodName().equals(invokedTarget.getMethodName())
+                        && signature.getDescriptor().equals(invokedTarget.getDescriptor()))
+                .map(methodContexts::get)
+                .filter(Objects::nonNull)
+                .toList();
     }
 
     public MethodContext getMethodContext(MethodSignature sig) {

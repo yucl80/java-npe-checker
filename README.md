@@ -1,9 +1,9 @@
 # BCEL NPE Checker
 
-基于 **Apache BCEL 6.10.0** 和 **Java 25 LTS** 实现的增量空指针（NPE）静态分析工具，完整落地四步分析流程：
+基于 **Apache BCEL 6.10.0** 和 **Java 17**（已在 Temurin JDK 25.0.5.1 上验证 `mvn test` 通过）实现的增量空指针（NPE）静态分析工具，完整落地四步分析流程：
 
-1. **构建函数调用链 (`CallGraphBuilder`)**：扫描目录或 JAR 包中的 `.class` 字节码，构建正向/反向调用图，结合 CHA（类继承树）展开虚方法/接口调用，并索引 `PUTFIELD`/`PUTSTATIC` 写入点。
-2. **映射变更函数 (`DiffMapper`)**：解析 `git diff`（或显式 `Class:lines` 参数），通过 `LineNumberTable` 将源码变更行精确映射到 BCEL `MethodContext` 与 `InstructionHandle`。
+1. **索引 class 并加载外部调用边 (`ClassRepository` / `CallGraphBuilder` / `CallEdgeProvider`)**：扫描目录或 JAR 包中的 `.class` 字节码，建立只读 class/方法/继承/字段索引；调用关系由外部 `caller -> callee` 边提供，`CallSiteResolver` 在 caller 字节码中定位调用点，分析阶段不再用本地 CHA 展开虚调用目标。
+2. **映射变更函数 (`GitDiffParser` / `ChangedMethodResolver`)**：解析 `git diff`（或显式 `Class:lines` 参数），通过 `LineNumberTable` 将源码变更行映射到 BCEL `MethodContext` 与 `InstructionHandle`；纯删除行按完整方法签名匹配，新增文件按整类展开，无 `LineNumberTable` 时退化为方法级报告。
 3. **变更点局部数据流分析 (`IntraProceduralNullAnalyzer`)**：按 JVM 值建模操作数栈与局部变量，处理 category-2 值及 `DUP*` 操作；支持 `IFNULL`/`IFNONNULL`、`IF_ACMP*`、`instanceof` 路径精化（包括已知 null 时剪除不可能的匹配分支）、局部别名空值传播、`Objects.isNull/nonNull` 保护识别，以及在已知无副作用的 `Objects` 空值检查后保留堆事实；异常处理器边按可解析的异常类型筛选，并追踪常量下标的引用数组元素读写。无法确定引用空值状态时会保留为待验证候选，而不是按安全处理。
 4. **跨过程逆向追踪 (`InterProceduralBackwardTracer`)**：根据形参、实例/静态字段、子调用返回值等来源沿调用关系回溯；缓存方法内状态和返回摘要、检查构造函数初始化及调用环，并识别常见已知全名的参数、方法和字段 `@NonNull`/`@Nullable` 契约及其继承关系，以及方法/类/包级 `@NullMarked` 默认值、`@NullUnmarked` 覆盖和参数级 `@ParametersAreNonnullByDefault`/`@NonNullApi` 默认值。也会解析 BCEL 6.10 保留为未知属性的 type-use 注解，仅将顶层类型位置的注解用于值契约，不会把泛型实参注解误当成容器本身的契约。显式 Nullable 契约优先于非空默认值；未识别的同名注解不会被擅自当作空值契约。
 
@@ -25,6 +25,7 @@ mvn test-compile
 java -cp "target/classes:$(mvn dependency:build-classpath -Dmdep.outputFile=/dev/stdout -q)" \
   com.npechecker.NpeCheckerMain \
   --classes target/test-classes \
+  --call-edges call-edges.json \
   --changes "com.npechecker.demo.SampleTarget:24,28,35,39,40"
 ```
 
@@ -33,6 +34,7 @@ java -cp "target/classes:$(mvn dependency:build-classpath -Dmdep.outputFile=/dev
 java -cp "target/classes:$(mvn dependency:build-classpath -Dmdep.outputFile=/dev/stdout -q)" \
   com.npechecker.NpeCheckerMain \
   --classes target/test-classes \
+  --call-edges call-edges.json \
   --changes "com.npechecker.demo.SampleTarget:24,28,35,39,40" \
   --format sarif
 ```
@@ -43,5 +45,25 @@ git diff HEAD~1 > changes.diff
 java -cp "target/classes:$(mvn dependency:build-classpath -Dmdep.outputFile=/dev/stdout -q)" \
   com.npechecker.NpeCheckerMain \
   --classes /path/to/your/target/classes \
+  --call-edges call-edges.json \
   --diff changes.diff
 ```
+
+`call-edges.json` 由外部调用链模块提供，格式如下：
+
+```json
+{
+  "edges": [
+    {
+      "callerClass": "com.example.A",
+      "callerMethod": "caller",
+      "callerDescriptor": "()V",
+      "calleeClass": "com.example.B",
+      "calleeMethod": "callee",
+      "calleeDescriptor": "()V"
+    }
+  ]
+}
+```
+
+测试时可使用 `BytecodeCallEdgeExtractor` 从字节码生成该文件；生产流程不会自行构建调用图。

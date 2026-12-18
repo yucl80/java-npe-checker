@@ -6,8 +6,12 @@ import javax.annotation.Nullable;
 
 import com.npechecker.analysis.IntraProceduralNullAnalyzer.DerefCandidate;
 import com.npechecker.analysis.IntraProceduralNullAnalyzer.RedundantCheckCandidate;
+import com.npechecker.callgraph.BytecodeCallEdgeExtractor;
+import com.npechecker.callgraph.CallEdge;
+import com.npechecker.callgraph.CallEdgeInput;
 import com.npechecker.callgraph.CallGraphBuilder;
 import com.npechecker.model.MethodSignature;
+import com.npechecker.model.MethodSignature.CallSite;
 import com.npechecker.model.MethodSignature.MethodContext;
 import com.npechecker.model.NpeRisk;
 import com.npechecker.model.NpeRisk.RiskVerdict;
@@ -27,6 +31,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FindBugsAlignedAnalysisTest {
@@ -57,11 +62,154 @@ class FindBugsAlignedAnalysisTest {
     }
 
     @Test
-    void summaryDatabaseLearnsNullableReturnsAndAlwaysDereferencedParameters() throws Exception {
+    void provenanceNullReturnWithGuaranteedDerefBecomesCoreFinding() throws Exception {
+        Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
+        IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
+        InterProceduralBackwardTracer tracer = new InterProceduralBackwardTracer(callGraph, analyzer, 8);
+        MethodContext method = method(callGraph, "derefMaybeNullReturn");
+
+        DerefCandidate candidate = analyzer.findDereferenceRisks(method, allHandles(method)).stream()
+                .filter(c -> c.handle().getInstruction() instanceof InvokeInstruction)
+                .findFirst()
+                .orElseThrow();
+        NpeRisk risk = tracer.traceRisk(method, candidate);
+
+        assertEquals(RiskVerdict.CONFIRMED_NPE, risk.verdict());
+        assertEquals("NULL_RETURN_FROM_CALLEE", risk.rootCause().kind());
+        assertTrue(risk.rootCause().description().startsWith("方法 "));
+        assertNotNull(risk.rootCause().location().line());
+        assertTrue(risk.rootCause().location().method().contains("maybeNullReturn"));
+        assertTrue(risk.traceChain().stream().anyMatch(step -> step.contains("保证解引用")));
+    }
+
+    @Test
+    void valueLevelMustDerefUpgradesWhenDerefIsNotPostDominatedByEntry() throws Exception {
+        Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
+        IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
+        InterProceduralBackwardTracer tracer = new InterProceduralBackwardTracer(callGraph, analyzer, 8);
+        MethodContext method = method(callGraph, "maybeNullInsideBranchThenDeref");
+        DerefCandidate candidate = candidateAtInvoke(method, "length");
+
+        assertFalse(candidate.unconditionalDeref());
+        assertTrue(candidate.valueUnconditionallyDereferenced());
+        assertEquals(RiskVerdict.CONFIRMED_NPE, tracer.traceRisk(method, candidate).verdict());
+    }
+
+    @Test
+    void generatedTryWithResourcesNullCheckIsNotReportedAsRedundant() throws Exception {
+        Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
+        IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
+        MethodContext method = method(callGraph, "tryWithResourcesClose");
+
+        assertTrue(analyzer.findRedundantNullChecks(method, allHandles(method)).stream()
+                .noneMatch(check -> check.instructionText().contains("ifnull")
+                        || check.instructionText().contains("ifnonnull")));
+    }
+
+    @Test
+    void requireNonNullSuppressesFollowingDeref() throws Exception {
+        Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
+        IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
+        MethodContext method = method(callGraph, "derefAfterRequireNonNull");
+
+        assertFalse(analyzer.findDereferenceRisks(method, allHandles(method)).stream()
+                .anyMatch(candidate -> candidate.instructionText().contains("length")));
+    }
+
+    @Test
+    void nullFieldWithGuaranteedDerefBecomesCoreFinding() throws Exception {
+        Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
+        IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
+        InterProceduralBackwardTracer tracer = new InterProceduralBackwardTracer(callGraph, analyzer, 8);
+        MethodContext method = method(callGraph, "derefNullField");
+
+        DerefCandidate candidate = analyzer.findDereferenceRisks(method, allHandles(method)).stream()
+                .filter(c -> c.handle().getInstruction() instanceof InvokeInstruction)
+                .findFirst()
+                .orElseThrow();
+        NpeRisk risk = tracer.traceRisk(method, candidate);
+
+        assertEquals(RiskVerdict.CONFIRMED_NPE, risk.verdict());
+        assertEquals("FIELD_SET_TO_NULL", risk.rootCause().kind());
+        assertTrue(risk.rootCause().description().startsWith("字段 "));
+        assertNotNull(risk.rootCause().location().line());
+    }
+
+    @Test
+    void firstDefiniteNullCallSiteIsChosenByBytecodeOrder() throws Exception {
         Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
         CallGraphBuilder callGraph = new CallGraphBuilder();
         callGraph.scanPath(testClasses);
+        String owner = FindBugsAlignmentFixture.class.getName();
+        CallEdge edge = new CallEdge(owner, "callsCalleeTwice", "()I",
+                owner, "alwaysDerefParam", "(Ljava/lang/String;)I");
+        callGraph.applyCallEdges(new CallEdgeInput(List.of(edge)));
+        IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
+        InterProceduralBackwardTracer tracer = new InterProceduralBackwardTracer(callGraph, analyzer, 8);
+        MethodContext callee = callGraph.getMethodContext(edge.callee());
+
+        DerefCandidate candidate = analyzer.findDereferenceRisks(callee, allHandles(callee)).stream()
+                .filter(c -> c.targetState() instanceof NullState.FromParam)
+                .findFirst()
+                .orElseThrow();
+        NpeRisk risk = tracer.traceRisk(callee, candidate);
+        int firstCallLine = callGraph.getCallers(edge.callee()).stream()
+                .min(java.util.Comparator.comparingInt(site -> site.invokeHandle().getPosition()))
+                .map(CallSite::lineNumber)
+                .orElseThrow();
+
+        assertEquals(RiskVerdict.CONFIRMED_NPE, risk.verdict());
+        assertEquals("NULL_ARGUMENT_FROM_CALLER", risk.rootCause().kind());
+        assertEquals(firstCallLine, risk.rootCause().location().line());
+        assertTrue(risk.traceChain().stream().anyMatch(step -> step.contains("选中首个确定为空的调用点")));
+    }
+
+    @Test
+    void methodEffectSummaryCarriesStructuredNullOrigins() throws Exception {
+        Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
+        IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
+        MethodEffectAnalyzer effects = new MethodEffectAnalyzer(analyzer);
+
+        MethodEffectAnalyzer.MethodEffectSummary returnSummary =
+                effects.summarize(method(callGraph, "maybeNullReturn"));
+        List<MethodEffectAnalyzer.RootCauseHint> returnHints =
+                returnSummary.originLocations().getOrDefault("RETURN", List.of());
+        assertEquals(1, returnHints.size());
+        assertEquals("NULL_RETURN_FROM_CALLEE", returnHints.get(0).kind());
+        assertNotNull(returnHints.get(0).location().line());
+
+        MethodEffectAnalyzer.MethodEffectSummary fieldSummary =
+                effects.summarize(method(callGraph, "<clinit>"));
+        assertTrue(fieldSummary.fieldWrites().stream()
+                .anyMatch(write -> "nullField".equals(write.fieldName())
+                        && write.writtenValue() instanceof com.npechecker.model.NullState.DefiniteNull));
+        List<MethodEffectAnalyzer.RootCauseHint> fieldHints = fieldSummary.originLocations().entrySet().stream()
+                .filter(entry -> entry.getKey().endsWith(".nullField"))
+                .flatMap(entry -> entry.getValue().stream())
+                .toList();
+        assertEquals(1, fieldHints.size());
+        assertEquals("FIELD_SET_TO_NULL", fieldHints.get(0).kind());
+        assertNotNull(fieldHints.get(0).location().line());
+    }
+
+    @Test
+    void summaryDatabaseLearnsNullableReturnsAndAlwaysDereferencedParameters() throws Exception {
+        Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         IntraProceduralNullAnalyzer intra = new IntraProceduralNullAnalyzer(callGraph);
         NullnessSummaryDatabase summaries = new NullnessSummaryDatabase(callGraph, intra);
 
@@ -86,7 +234,8 @@ class FindBugsAlignedAnalysisTest {
 
         String sarif = NpeRiskReporter.renderSarif(List.of(risk));
         assertTrue(sarif.contains("NP_GUARANTEED_DEREF"));
-        assertTrue(sarif.contains("\"rank\":70"));
+        assertTrue(sarif.contains("\"rank\":4"));
+        assertTrue(sarif.contains("\"warningProperties\":[\"COMPLEX_PATH\"]"));
     }
 
     @Test
@@ -127,8 +276,7 @@ class FindBugsAlignedAnalysisTest {
     void detectsNullArgumentToAlwaysDereferencedParameterAndClassifiesReturnSource() throws Exception {
         Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
         NullnessSummaryDatabase summaries = new NullnessSummaryDatabase(callGraph, analyzer);
 
@@ -152,8 +300,7 @@ class FindBugsAlignedAnalysisTest {
 
         Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
         MethodContext equals = method(callGraph, BadEquals.class, "equals");
         assertTrue(analyzer.findEqualsNullHandlingIssues(equals, allHandles(equals))
@@ -164,8 +311,7 @@ class FindBugsAlignedAnalysisTest {
     void detectsOverrideContractMismatches() throws Exception {
         Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
 
         MethodContext tightened = method(callGraph, OverrideChild.class, "lookup");
@@ -197,8 +343,7 @@ class FindBugsAlignedAnalysisTest {
     void detectsParameterAnnotationMismatchAndUnwrittenField() throws Exception {
         Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         IntraProceduralNullAnalyzer analyzer = new IntraProceduralNullAnalyzer(callGraph);
         NullnessSummaryDatabase summaries = new NullnessSummaryDatabase(callGraph, analyzer);
 
@@ -226,8 +371,7 @@ class FindBugsAlignedAnalysisTest {
     private static void assertContractKind(String methodName, String expectedKind) throws Exception {
         Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         MethodContext method = method(callGraph, methodName);
         Set<InstructionHandle> handles = new LinkedHashSet<>(
                 Arrays.asList(method.getInstructionList().getInstructionHandles()));
@@ -274,8 +418,7 @@ class FindBugsAlignedAnalysisTest {
     private static MethodContext method(String name) throws Exception {
         Path testClasses = Path.of(FindBugsAlignmentFixture.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
-        CallGraphBuilder callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        CallGraphBuilder callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         return method(callGraph, name);
     }
 
@@ -341,12 +484,49 @@ class FindBugsAlignmentFixture {
         return 0;
     }
 
+    static int derefAfterRequireNonNull(String value) {
+        java.util.Objects.requireNonNull(value);
+        return value.length();
+    }
+
+    static void tryWithResourcesClose(AutoCloseable resource) throws Exception {
+        try (AutoCloseable ignored = resource) {
+            // no-op
+        }
+    }
+
+    static String nullField = null;
+
     static String maybeNullReturn(boolean flag) {
-        return flag ? null : "ok";
+        if (flag) {
+            return null;
+        }
+        return "ok";
+    }
+
+    static int derefMaybeNullReturn(boolean flag) {
+        return maybeNullReturn(flag).length();
+    }
+
+    static int maybeNullInsideBranchThenDeref(boolean flag) {
+        if (!flag) {
+            return 0;
+        }
+        String value = maybeNullReturn(flag);
+        return value.length();
+    }
+
+    static int derefNullField() {
+        return nullField.length();
     }
 
     static int alwaysDerefParam(String value) {
         return value.length();
+    }
+
+    static int callsCalleeTwice() {
+        alwaysDerefParam(null);
+        return alwaysDerefParam("ok");
     }
 
     static int kaboomThenCheck(String value) {

@@ -35,6 +35,8 @@ final class UnconditionalDerefAnalyzer {
     private final MethodContext ctx;
     private final Map<InstructionHandle, Set<String>> facts = new IdentityHashMap<>();
     private final Map<InstructionHandle, Boolean> mustReach = new IdentityHashMap<>();
+    private final Map<InstructionHandle, BitSet> postDominators = new IdentityHashMap<>();
+    private final Map<InstructionHandle, Integer> indexes = new IdentityHashMap<>();
 
     UnconditionalDerefAnalyzer(IntraProceduralNullAnalyzer intra, MethodContext ctx) {
         this.intra = intra;
@@ -105,7 +107,7 @@ final class UnconditionalDerefAnalyzer {
             }
 
             FrameState frame = frameAt(handle);
-            if (frame != null) {
+            if (frame != null && !intra.isInsideNullCatch(ctx, handle)) {
                 StackSlot dereferenced = intra.dereferencedSlot(handle.getInstruction(), frame, ctx.getCpg());
                 if (dereferenced != null && dereferenced.valueId() != null) {
                     String canonical = frame.canonicalValueId(dereferenced.valueId());
@@ -125,12 +127,10 @@ final class UnconditionalDerefAnalyzer {
 
     private void computeMustReach(InstructionHandle[] handles,
                                   Map<InstructionHandle, List<InstructionHandle>> successors) {
-        Map<InstructionHandle, Integer> indexes = new IdentityHashMap<>();
         for (int i = 0; i < handles.length; i++) indexes.put(handles[i], i);
 
         BitSet allNodes = new BitSet(handles.length);
         allNodes.set(0, handles.length);
-        Map<InstructionHandle, BitSet> postDominators = new IdentityHashMap<>();
         for (InstructionHandle handle : handles) {
             BitSet set = new BitSet(handles.length);
             if (successors.get(handle).isEmpty()) set.set(indexes.get(handle));
@@ -166,11 +166,19 @@ final class UnconditionalDerefAnalyzer {
         }
     }
 
+    /** a 是否被 b 严格后支配（b 到出口的所有路径都经过 a，且 a != b）。 */
+    boolean isStrictlyPostDominatedBy(InstructionHandle a, InstructionHandle b) {
+        if (a == null || b == null || a == b) return false;
+        Integer aIndex = indexes.get(a);
+        BitSet bDominators = postDominators.get(b);
+        return aIndex != null && bDominators != null && bDominators.get(aIndex);
+    }
+
     private FrameState frameAt(InstructionHandle handle) {
         return intra.analyze(ctx).get(handle);
     }
 
-    private static List<InstructionHandle> normalSuccessors(InstructionHandle handle) {
+    private List<InstructionHandle> normalSuccessors(InstructionHandle handle) {
         Instruction inst = handle.getInstruction();
         List<InstructionHandle> out = new ArrayList<>();
         if (inst instanceof ReturnInstruction || inst instanceof ATHROW) return out;
@@ -185,6 +193,7 @@ final class UnconditionalDerefAnalyzer {
         } else {
             addIfPresent(out, handle.getNext());
         }
+        out.removeIf(next -> !intra.isEdgeFeasible(ctx, handle, next));
         return out;
     }
 

@@ -1,6 +1,7 @@
 package com.npechecker.analysis;
 
 import com.npechecker.analysis.IntraProceduralNullAnalyzer.DerefCandidate;
+import com.npechecker.callgraph.BytecodeCallEdgeExtractor;
 import com.npechecker.callgraph.CallGraphBuilder;
 import com.npechecker.model.MethodSignature.MethodContext;
 import com.npechecker.model.NpeRisk;
@@ -32,8 +33,7 @@ class NestedObjectAnalysisTest {
     static void setUp() throws Exception {
         Path testClasses = Path.of(NestedObjectAnalysisTest.class
                 .getProtectionDomain().getCodeSource().getLocation().toURI());
-        callGraph = new CallGraphBuilder();
-        callGraph.scanPath(testClasses);
+        callGraph = BytecodeCallEdgeExtractor.builderWithBytecodeCallEdges(testClasses);
         analyzer = new IntraProceduralNullAnalyzer(callGraph);
         tracer = new InterProceduralBackwardTracer(callGraph, analyzer, 8);
     }
@@ -84,7 +84,7 @@ class NestedObjectAnalysisTest {
         InstructionHandle leafRead = fieldAccess(method, "leaf");
         IntraProceduralNullAnalyzer.FrameState frame = analyzer.analyze(method).get(leafRead);
 
-        assertTrue(frame.peek(0).state() instanceof com.npechecker.model.NullState.DefiniteNonNull);
+        assertTrue(frame.peek(0).state().isDefinitelyNonNull());
     }
 
     @Test
@@ -118,7 +118,8 @@ class NestedObjectAnalysisTest {
         NpeRisk nullRisk = tracer.traceRisk(nullMethod, methodCallCandidate(nullMethod, "length"));
 
         assertEquals(RiskVerdict.SAFE, initializedRisk.verdict());
-        assertEquals(RiskVerdict.UNVALIDATED_INPUT, nullRisk.verdict());
+        assertEquals(RiskVerdict.CONFIRMED_NPE, nullRisk.verdict());
+        assertEquals("FIELD_SET_TO_NULL", nullRisk.rootCause().kind());
     }
 
     @Test
@@ -154,7 +155,7 @@ class NestedObjectAnalysisTest {
     }
 
     @Test
-    void mixedNullAndNonNullCallersProducePotentialRatherThanDefiniteRisk() {
+    void mixedNullAndNonNullCallersChooseFirstDefiniteNullCaller() {
         MethodContext method = method("readMixedCallerValue");
         DerefCandidate candidate = analyzer.findDereferenceRisks(method,
                         new LinkedHashSet<>(Arrays.asList(method.getInstructionList().getInstructionHandles())))
@@ -164,7 +165,9 @@ class NestedObjectAnalysisTest {
                 .findFirst()
                 .orElseThrow();
 
-        assertEquals(RiskVerdict.POTENTIAL_NPE, tracer.traceRisk(method, candidate).verdict());
+        NpeRisk risk = tracer.traceRisk(method, candidate);
+        assertEquals(RiskVerdict.CONFIRMED_NPE, risk.verdict());
+        assertEquals("NULL_ARGUMENT_FROM_CALLER", risk.rootCause().kind());
     }
 
     @Test
@@ -179,6 +182,30 @@ class NestedObjectAnalysisTest {
                 .orElseThrow();
 
         assertEquals(RiskVerdict.POTENTIAL_NPE, tracer.traceRisk(method, candidate).verdict());
+    }
+
+    @Test
+    void virtualCallWithoutExternalEdgesIsNotExpandedByLocalCha() throws Exception {
+        Path testClasses = Path.of(NestedObjectAnalysisTest.class
+                .getProtectionDomain().getCodeSource().getLocation().toURI());
+        CallGraphBuilder localOnly = new CallGraphBuilder();
+        localOnly.scanPath(testClasses);
+        IntraProceduralNullAnalyzer localAnalyzer = new IntraProceduralNullAnalyzer(localOnly);
+        InterProceduralBackwardTracer localTracer =
+                new InterProceduralBackwardTracer(localOnly, localAnalyzer, 8);
+        MethodContext method = localOnly.getMethodContext(method("readThroughProvider").getSignature());
+
+        DerefCandidate candidate = localAnalyzer.findDereferenceRisks(method,
+                        new LinkedHashSet<>(Arrays.asList(method.getInstructionList().getInstructionHandles())))
+                .stream()
+                .filter(risk -> risk.handle().getInstruction() instanceof InvokeInstruction invoke
+                        && invoke.getMethodName(method.getCpg()).equals("length"))
+                .findFirst()
+                .orElseThrow();
+        NpeRisk risk = localTracer.traceRisk(method, candidate);
+
+        assertEquals(RiskVerdict.UNVALIDATED_INPUT, risk.verdict());
+        assertFalse(risk.traceChain().stream().anyMatch(step -> step.contains("CHA 目标")));
     }
 
     @Test

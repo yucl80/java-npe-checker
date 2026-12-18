@@ -1,6 +1,6 @@
 package com.npechecker.analysis;
 
-import com.npechecker.callgraph.CallGraphBuilder;
+import com.npechecker.callgraph.ClassRepository;
 import com.npechecker.model.MethodSignature;
 import com.npechecker.model.MethodSignature.MethodContext;
 import com.npechecker.model.NullState;
@@ -28,7 +28,21 @@ public final class NullnessSummaryDatabase {
     private final Set<MethodParam> alwaysDereferencedParams = new HashSet<>();
     private final Set<String> writtenFields = new HashSet<>();
 
-    public NullnessSummaryDatabase(CallGraphBuilder callGraph, IntraProceduralNullAnalyzer intra) {
+    public NullnessSummaryDatabase(ClassRepository callGraph, IntraProceduralNullAnalyzer intra) {
+        this(callGraph, intra, NullnessSummaryCache.empty(""), null);
+    }
+
+    public NullnessSummaryDatabase(ClassRepository callGraph,
+                                   IntraProceduralNullAnalyzer intra,
+                                   NullnessSummaryCache cache,
+                                   String fingerprint) {
+        if (cache != null && fingerprint != null && fingerprint.equals(cache.fingerprint())
+                && !cache.nullableReturnMethods().isEmpty()) {
+            nullableReturnMethods.addAll(cache.nullableReturnMethods());
+            alwaysDereferencedParams.addAll(cache.alwaysDereferencedParams());
+            writtenFields.addAll(cache.writtenFields());
+            return;
+        }
         for (MethodContext context : callGraph.getAllMethods().values()) {
             NullState returnState = intra.summarizeReturnState(context);
             if (returnState instanceof NullState.DefiniteNull
@@ -83,5 +97,10 @@ public final class NullnessSummaryDatabase {
 
     public static String fieldKey(String owner, String name, String descriptor) {
         return owner + "." + name + ":" + descriptor;
+    }
+
+    public NullnessSummaryCache toCache(String fingerprint) {
+        return new NullnessSummaryCache(
+                fingerprint, nullableReturnMethods, alwaysDereferencedParams, writtenFields);
     }
 }

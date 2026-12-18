@@ -1,8 +1,13 @@
 package com.npechecker.report;
 
+import com.npechecker.analysis.DefiniteNullDereferenceDetector;
+import com.npechecker.model.Location;
 import com.npechecker.model.NpeRisk;
 import com.npechecker.model.NpeRisk.RiskVerdict;
 import com.npechecker.model.NullState;
+import com.npechecker.model.RootCause;
+import com.npechecker.model.RiskEvidence;
+import com.npechecker.model.WarningProperty;
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -59,44 +64,158 @@ public final class NpeRiskReporter {
     }
 
     private static String renderJsonFinding(NpeRisk risk) {
+        boolean core = DefiniteNullDereferenceDetector.isCoreFinding(risk);
         String trace = risk.traceChain().stream()
                 .map(NpeRiskReporter::quote)
                 .collect(Collectors.joining(","));
-        return "{\"ruleId\":" + quote(ruleId(risk))
-                + ",\"verdict\":" + quote(risk.verdict().name())
-                + ",\"method\":" + quote(risk.method().toString())
-                + ",\"uri\":" + quote(sourceUri(risk))
-                + ",\"line\":" + risk.lineNumber()
-                + ",\"instruction\":" + quote(risk.derefInstruction())
-                + ",\"nullState\":" + quote(risk.initialState().toString())
-                + ",\"unconditionalDeref\":" + risk.unconditionalDeref()
-                + ",\"pathComplexity\":" + risk.pathComplexity()
-                + ",\"weakEvidence\":" + risk.weakEvidence()
-                + ",\"redundancyKind\":" + quote(risk.redundancyKind() == null ? "" : risk.redundancyKind())
-                + ",\"contractKind\":" + quote(risk.contractKind() == null ? "" : risk.contractKind())
-                + ",\"trace\":[" + trace + "]}";
+        StringBuilder json = new StringBuilder("{");
+        json.append("\"findingType\":").append(quote(core ? "DEFINITE_NPE" : "EXTENDED"));
+        json.append(",\"ruleId\":").append(quote(ruleId(risk)));
+        json.append(",\"verdict\":").append(quote(risk.verdict().name()));
+        json.append(",\"method\":").append(quote(risk.method().toString()));
+        json.append(",\"uri\":").append(quote(sourceUri(risk)));
+        json.append(",\"file\":").append(quote(sourceUri(risk)));
+        json.append(",\"class\":").append(quote(risk.method().getClassName()));
+        json.append(",\"methodName\":").append(quote(risk.method().getMethodName()));
+        json.append(",\"line\":").append(lineJson(risk.lineNumber()));
+        json.append(",\"accuracy\":").append(quote(risk.lineNumber() > 0 ? "LINE" : "METHOD"));
+        json.append(",\"instruction\":").append(quote(risk.derefInstruction()));
+        json.append(",\"nullState\":").append(quote(risk.initialState().toString()));
+        json.append(",\"unconditionalDeref\":").append(risk.unconditionalDeref());
+        json.append(",\"pathComplexity\":").append(risk.pathComplexity());
+        json.append(",\"weakEvidence\":").append(risk.weakEvidence());
+        json.append(",\"valueUnconditionallyDereferenced\":")
+                .append(risk.valueUnconditionallyDereferenced());
+        json.append(",\"nullSourceEvidence\":").append(stringArrayJson(risk.nullSourceEvidence()));
+        json.append(",\"doomedEvidence\":").append(stringArrayJson(risk.doomedEvidence()));
+        json.append(",\"derefEvidence\":").append(stringArrayJson(risk.derefEvidence()));
+        json.append(",\"warningProperties\":").append(warningPropertiesJson(risk.warningProperties()));
+        json.append(",\"rank\":").append(risk.rank());
+        json.append(",\"confidence\":").append(quote(confidence(risk)));
+        json.append(",\"rootCauseKind\":")
+                .append(quote(risk.rootCause() == null ? "" : risk.rootCause().kind()));
+        json.append(",\"redundancyKind\":")
+                .append(quote(risk.redundancyKind() == null ? "" : risk.redundancyKind()));
+        json.append(",\"contractKind\":")
+                .append(quote(risk.contractKind() == null ? "" : risk.contractKind()));
+        json.append(",\"trace\":[").append(trace).append("]");
+        if (!risk.evidence().isEmpty()) {
+            json.append(",\"changeAnchored\":").append(risk.evidence().changeAnchored());
+            json.append(",\"changeIntroduced\":").append(risk.evidence().changeIntroduced());
+            json.append(",\"preExisting\":").append(risk.evidence().preExisting());
+            json.append(",\"propagationPath\":").append(stepsJson(risk.evidence().propagationPath()));
+            json.append(",\"triggerConditions\":").append(stepsJson(risk.evidence().triggerConditions()));
+            json.append(",\"callChain\":").append(stringArrayJson(risk.evidence().callChain()));
+            json.append(",\"typeEvidence\":").append(stringArrayJson(risk.evidence().typeEvidence()));
+            if (risk.evidence().callSiteLine() != null) {
+                json.append(",\"callSiteLine\":").append(risk.evidence().callSiteLine());
+            }
+            if (risk.evidence().callSiteOrdinal() != null) {
+                json.append(",\"callSiteOrdinal\":").append(risk.evidence().callSiteOrdinal());
+            }
+            if (risk.evidence().unvalidatedReason() != null) {
+                json.append(",\"unvalidatedReason\":").append(quote(risk.evidence().unvalidatedReason()));
+            }
+            if (risk.evidence().suggestedRuntimeCheck() != null) {
+                json.append(",\"suggestedRuntimeCheck\":").append(quote(risk.evidence().suggestedRuntimeCheck()));
+            }
+            if (risk.evidence().confidence() != null) {
+                json.append(",\"evidenceConfidence\":").append(quote(risk.evidence().confidence()));
+            }
+            if (risk.evidence().libraryModelHit() != null) {
+                json.append(",\"libraryModelHit\":").append(quote(risk.evidence().libraryModelHit()));
+            }
+        }
+
+        if (core) {
+            json.append(",\"canonicalRuleId\":\"NP_DEFINITE_NULL_DEREFERENCE\"");
+            String source = sourceUri(risk);
+            Location dereference = risk.lineNumber() > 0
+                    ? Location.line(source, risk.method(), risk.lineNumber(), -1)
+                    : Location.method(source, risk.method());
+            json.append(",\"dereference\":").append(renderLocation(dereference));
+            json.append(",\"rootCause\":").append(renderRootCause(risk.rootCause(), source, risk.method()));
+        }
+        return json.append("}").toString();
+    }
+
+    private static String renderRootCause(RootCause rootCause, String fallbackSource, com.npechecker.model.MethodSignature method) {
+        if (rootCause == null) {
+            Location fallback = Location.method(fallbackSource, method);
+            return "{\"kind\":\"NULL_LITERAL_ASSIGNMENT\",\"description\":\"根因位置不可用\","
+                    + renderLocationFields(fallback) + "}";
+        }
+        return "{\"kind\":" + quote(rootCause.kind())
+                + ",\"description\":" + quote(rootCause.description())
+                + "," + renderLocationFields(rootCause.location()) + "}";
+    }
+
+    private static String renderLocation(Location location) {
+        return "{" + renderLocationFields(location) + "}";
+    }
+
+    private static String renderLocationFields(Location location) {
+        return "\"file\":" + quote(location.file() == null ? "" : location.file())
+                + ",\"class\":" + quote(location.className())
+                + ",\"method\":" + quote(location.method())
+                + ",\"line\":" + lineJson(location.line())
+                + ",\"accuracy\":" + quote(location.accuracy().name());
+    }
+
+    private static String lineJson(Integer line) {
+        return line == null || line <= 0 ? "null" : Integer.toString(line);
     }
 
     private static String renderSarifResult(NpeRisk risk) {
+        boolean core = DefiniteNullDereferenceDetector.isCoreFinding(risk);
         String region = risk.lineNumber() > 0
                 ? ",\"region\":{\"startLine\":" + risk.lineNumber() + "}"
                 : "";
         String trace = risk.traceChain().stream()
                 .map(NpeRiskReporter::quote)
                 .collect(Collectors.joining(","));
-        String properties = "{\"verdict\":" + quote(risk.verdict().name())
+        String properties = "{\"findingType\":" + quote(core ? "DEFINITE_NPE" : "EXTENDED")
+                + ",\"rootCauseKind\":" + quote(risk.rootCause() == null ? "" : risk.rootCause().kind())
+                + ",\"verdict\":" + quote(risk.verdict().name())
                 + ",\"confidence\":" + quote(confidence(risk))
                 + ",\"unconditionalDeref\":" + risk.unconditionalDeref()
                 + ",\"pathComplexity\":" + risk.pathComplexity()
                 + ",\"weakEvidence\":" + risk.weakEvidence()
+                + ",\"valueUnconditionallyDereferenced\":" + risk.valueUnconditionallyDereferenced()
+                + ",\"nullSourceEvidence\":" + stringArrayJson(risk.nullSourceEvidence())
+                + ",\"doomedEvidence\":" + stringArrayJson(risk.doomedEvidence())
+                + ",\"derefEvidence\":" + stringArrayJson(risk.derefEvidence())
+                + ",\"warningProperties\":" + warningPropertiesJson(risk.warningProperties())
+                + ",\"rank\":" + risk.rank()
                 + ",\"redundancyKind\":" + quote(risk.redundancyKind() == null ? "" : risk.redundancyKind())
                 + ",\"contractKind\":" + quote(risk.contractKind() == null ? "" : risk.contractKind())
                 + ",\"nullState\":" + quote(risk.initialState().toString())
                 + ",\"instruction\":" + quote(risk.derefInstruction())
-                + ",\"trace\":[" + trace + "]}";
+                + ",\"trace\":[" + trace + "]"
+                + (risk.evidence().isEmpty() ? "" :
+                   ",\"changeAnchored\":" + risk.evidence().changeAnchored()
+                   + ",\"changeIntroduced\":" + risk.evidence().changeIntroduced()
+                   + ",\"preExisting\":" + risk.evidence().preExisting()
+                   + ",\"propagationPath\":" + stepsJson(risk.evidence().propagationPath())
+                   + ",\"triggerConditions\":" + stepsJson(risk.evidence().triggerConditions())
+                   + ",\"callChain\":" + stringArrayJson(risk.evidence().callChain())
+                   + ",\"typeEvidence\":" + stringArrayJson(risk.evidence().typeEvidence())
+                   + (risk.evidence().callSiteLine() == null ? "" :
+                      ",\"callSiteLine\":" + risk.evidence().callSiteLine())
+                   + (risk.evidence().callSiteOrdinal() == null ? "" :
+                      ",\"callSiteOrdinal\":" + risk.evidence().callSiteOrdinal())
+                   + (risk.evidence().unvalidatedReason() == null ? "" :
+                      ",\"unvalidatedReason\":" + quote(risk.evidence().unvalidatedReason()))
+                   + (risk.evidence().suggestedRuntimeCheck() == null ? "" :
+                      ",\"suggestedRuntimeCheck\":" + quote(risk.evidence().suggestedRuntimeCheck()))
+                   + (risk.evidence().confidence() == null ? "" :
+                      ",\"evidenceConfidence\":" + quote(risk.evidence().confidence()))
+                   + (risk.evidence().libraryModelHit() == null ? "" :
+                      ",\"libraryModelHit\":" + quote(risk.evidence().libraryModelHit())))
+                + "}";
         return "{\"ruleId\":" + quote(ruleId(risk))
                 + ",\"level\":" + quote(level(risk.verdict()))
-                + ",\"rank\":" + rank(risk)
+                + ",\"rank\":" + risk.rank()
                 + ",\"message\":{\"text\":" + quote(message(risk))
                 + "},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":"
                 + quote(sourceUri(risk)) + "}" + region + "}}],\"properties\":" + properties + "}";
@@ -109,6 +228,11 @@ public final class NpeRiskReporter {
                 && (risk.verdict() == RiskVerdict.POTENTIAL_NPE
                 || risk.verdict() == RiskVerdict.CONFIRMED_NPE)) {
             return "NP_NULL_ON_SOME_PATH_FROM_RETURN_VALUE";
+        }
+        if ((risk.initialState() instanceof NullState.FromField
+                || risk.initialState() instanceof NullState.FromStaticField)
+                && risk.verdict() == RiskVerdict.CONFIRMED_NPE) {
+            return "NP_GUARANTEED_DEREF";
         }
         return switch (risk.verdict()) {
             case CONFIRMED_NPE -> "NP_ALWAYS_NULL";
@@ -199,22 +323,6 @@ public final class NpeRiskReporter {
         };
     }
 
-    private static int rank(NpeRisk risk) {
-        return switch (risk.verdict()) {
-            case CONFIRMED_NPE -> 90;
-            case POTENTIAL_NPE -> {
-                int value = risk.unconditionalDeref() ? 75 : 65;
-                value -= Math.max(0, risk.pathComplexity() - 1) * 5;
-                if (risk.weakEvidence()) value -= 20;
-                yield Math.max(10, value);
-            }
-            case UNVALIDATED_INPUT -> 30;
-            case REDUNDANT_NULL_CHECK -> 20;
-            case CONTRACT_VIOLATION -> 60;
-            case SAFE -> 0;
-        };
-    }
-
     private static String sourceUri(NpeRisk risk) {
         String className = risk.method().getClassName();
         int packageEnd = className.lastIndexOf('.');
@@ -227,6 +335,28 @@ public final class NpeRiskReporter {
             sourceFileName = topLevelClass + ".java";
         }
         return packagePath + sourceFileName;
+    }
+
+    private static String stepsJson(List<RiskEvidence.Step> steps) {
+        if (steps == null || steps.isEmpty()) return "[]";
+        return steps.stream().map(step -> "{"
+                        + "\"kind\":" + quote(step.kind())
+                        + ",\"location\":" + quote(step.location())
+                        + ",\"line\":" + (step.line() == null ? "null" : step.line())
+                        + ",\"state\":" + quote(step.state())
+                        + "}")
+                .collect(Collectors.joining(",", "[", "]"));
+    }
+
+    private static String stringArrayJson(List<String> values) {
+        if (values == null || values.isEmpty()) return "[]";
+        return values.stream().map(NpeRiskReporter::quote).collect(Collectors.joining(",", "[", "]"));
+    }
+
+    private static String warningPropertiesJson(List<WarningProperty> properties) {
+        if (properties == null || properties.isEmpty()) return "[]";
+        return properties.stream().map(WarningProperty::name).map(NpeRiskReporter::quote)
+                .collect(Collectors.joining(",", "[", "]"));
     }
 
     private static String quote(String value) {

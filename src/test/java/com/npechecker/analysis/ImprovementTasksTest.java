@@ -223,6 +223,27 @@ class ImprovementTasksTest {
     }
 
     @Test
+    void p15ContradictoryPathConstraintsAreDetected() throws Exception {
+        MethodContext method = method("contradictoryNullChecks");
+        IntraProceduralNullAnalyzer intra = new IntraProceduralNullAnalyzer();
+        DerefCandidate candidate = intra.findDereferenceRisks(method, allHandles(method)).stream()
+                .filter(item -> item.instructionText().contains("length"))
+                .findFirst().orElseThrow();
+        assertEquals("INFEASIBLE_PATH", candidate.weakEvidenceReason());
+    }
+
+    @Test
+    void p14EqualsNullPredicatesRefineBranches() throws Exception {
+        IntraProceduralNullAnalyzer intra = new IntraProceduralNullAnalyzer();
+        for (String name : List.of("guardedByEqualsNull", "guardedByStringEqualsNull")) {
+            MethodContext method = method(name);
+            assertTrue(intra.findDereferenceRisks(method, allHandles(method)).stream()
+                    .noneMatch(candidate -> candidate.instructionText().contains("length")),
+                    name);
+        }
+    }
+
+    @Test
     void p10JSpecifyTypeArgumentNullabilityIsApplied() throws Exception {
         MethodContext method = method("nullableListElement");
         assertTrue(NullnessAnnotations
@@ -376,6 +397,25 @@ class ImprovementFixture {
             return value.get().length();
         }
         return 0;
+    }
+
+    static int contradictoryNullChecks(String value, String other) {
+        if (java.util.Objects.isNull(other)) {
+            if (java.util.Objects.nonNull(other)) {
+                return value.length();
+            }
+        }
+        return 0;
+    }
+
+    static int guardedByEqualsNull(String value) {
+        if (java.util.Objects.equals(null, value)) return 0;
+        return value.length();
+    }
+
+    static int guardedByStringEqualsNull(String value) {
+        if (value.equals(null)) return 0;
+        return value.length();
     }
 
     static int nullableListElement(

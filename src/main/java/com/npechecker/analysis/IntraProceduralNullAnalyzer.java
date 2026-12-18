@@ -56,6 +56,7 @@ public class IntraProceduralNullAnalyzer {
         final Set<String> contractNonNullFields;
         final Map<String, LambdaBinding> lambdaBindings;
         final Map<String, Set<Integer>> nullableTypeArguments;
+        final List<PathConstraint> pathConstraints;
         boolean exceptionPath;
         boolean switchDefaultPath;
         boolean nonShortCircuit;
@@ -195,6 +196,27 @@ public class IntraProceduralNullAnalyzer {
                    Set<String> contractNonNullFields,
                    Map<String, LambdaBinding> lambdaBindings,
                    Map<String, Set<Integer>> nullableTypeArguments) {
+            this(stack, locals, localValueIds, valueFacts, phiAliases, exceptionPath,
+                    switchDefaultPath, valueOrigins, valueNumberKeys, nonShortCircuit,
+                    fieldVersions, contractNonNullFields, lambdaBindings, nullableTypeArguments,
+                    List.of());
+        }
+
+        FrameState(List<StackSlot> stack,
+                   Map<Integer, NullState> locals,
+                   Map<Integer, String> localValueIds,
+                   Map<String, NullState> valueFacts,
+                   Map<String, String> phiAliases,
+                   boolean exceptionPath,
+                   boolean switchDefaultPath,
+                   Map<String, NullState> valueOrigins,
+                   Map<String, String> valueNumberKeys,
+                   boolean nonShortCircuit,
+                   Map<String, Integer> fieldVersions,
+                   Set<String> contractNonNullFields,
+                   Map<String, LambdaBinding> lambdaBindings,
+                   Map<String, Set<Integer>> nullableTypeArguments,
+                   List<PathConstraint> pathConstraints) {
             this.stack = stack;
             this.locals = locals;
             this.localValueIds = localValueIds;
@@ -209,6 +231,7 @@ public class IntraProceduralNullAnalyzer {
             this.contractNonNullFields = contractNonNullFields;
             this.lambdaBindings = lambdaBindings;
             this.nullableTypeArguments = nullableTypeArguments;
+            this.pathConstraints = pathConstraints;
         }
 
         FrameState copy() {
@@ -220,7 +243,7 @@ public class IntraProceduralNullAnalyzer {
                     new HashMap<>(valueOrigins), new HashMap<>(valueNumberKeys),
                     nonShortCircuit, new HashMap<>(fieldVersions),
                     new HashSet<>(contractNonNullFields), new HashMap<>(lambdaBindings),
-                    copiedTypeArguments);
+                    copiedTypeArguments, new ArrayList<>(pathConstraints));
         }
 
         boolean isExceptionPath() {
@@ -411,6 +434,15 @@ public class IntraProceduralNullAnalyzer {
                     existing.addAll(argument.getValue());
                     changed = true;
                 }
+            }
+            List<PathConstraint> commonConstraints = new ArrayList<>();
+            for (PathConstraint constraint : pathConstraints) {
+                if (other.pathConstraints.contains(constraint)) commonConstraints.add(constraint);
+            }
+            if (!pathConstraints.equals(commonConstraints)) {
+                pathConstraints.clear();
+                pathConstraints.addAll(commonConstraints);
+                changed = true;
             }
             for (Map.Entry<String, Integer> version : other.fieldVersions.entrySet()) {
                 int existing = fieldVersions.getOrDefault(version.getKey(), 0);
@@ -974,6 +1006,8 @@ public class IntraProceduralNullAnalyzer {
         boolean targetMeansNull = targetMeansTrue == trueMeansNull;
         refineLocal(branchState, sourceValue, targetMeansNull);
         refineLocal(fallState, sourceValue, !targetMeansNull);
+        withConstraint(branchState, predicateId, targetMeansTrue);
+        withConstraint(fallState, predicateId, !targetMeansTrue);
         branchState = downgraded(branchState);
         fallState = downgraded(fallState);
 
@@ -1057,7 +1091,7 @@ public class IntraProceduralNullAnalyzer {
         String[] parts = body.split("\\|", 2);
         if (parts.length != 2) return false;
         return propagatePresenceBranch(handle, instruction, frame,
-                "mapget|" + parts[0] + "|" + parts[1], inStates, worklist, inQueue);
+                "mapget|" + parts[0] + "|" + parts[1], predicateId, inStates, worklist, inQueue);
     }
 
     private boolean propagateOptionalPresentBranch(InstructionHandle handle,
@@ -1070,7 +1104,7 @@ public class IntraProceduralNullAnalyzer {
         String receiver = predicateId.substring(OPTIONAL_PRESENT_PREDICATE_PREFIX.length());
         if (receiver.isEmpty()) return false;
         return propagatePresenceBranch(handle, instruction, frame,
-                "optionalget|" + receiver, inStates, worklist, inQueue);
+                "optionalget|" + receiver, predicateId, inStates, worklist, inQueue);
     }
 
     private boolean propagateContractBranch(InstructionHandle handle,
@@ -1101,6 +1135,9 @@ public class IntraProceduralNullAnalyzer {
                 refineTo(fallState, field, NullState.CHECKED_NON_NULL);
             }
         }
+        boolean targetMeansTrue = instruction instanceof IFNE;
+        withConstraint(branchState, predicateId, targetMeansTrue);
+        withConstraint(fallState, predicateId, !targetMeansTrue);
         branchState = downgraded(branchState);
         fallState = downgraded(fallState);
         propagate(((BranchInstruction) instruction).getTarget(), branchState, inStates, worklist, inQueue);
@@ -1114,6 +1151,7 @@ public class IntraProceduralNullAnalyzer {
                                             Instruction instruction,
                                             FrameState frame,
                                             String resultId,
+                                            String predicateId,
                                             Map<InstructionHandle, FrameState> inStates,
                                             Deque<InstructionHandle> worklist,
                                             Set<InstructionHandle> inQueue) {
@@ -1126,6 +1164,9 @@ public class IntraProceduralNullAnalyzer {
                 targetMeansPresent ? NullState.CHECKED_NON_NULL : NullState.CHECKED_NULL);
         refineTo(fallState, result,
                 targetMeansPresent ? NullState.CHECKED_NULL : NullState.CHECKED_NON_NULL);
+        boolean targetMeansTrue = instruction instanceof IFNE;
+        withConstraint(branchState, predicateId, targetMeansTrue);
+        withConstraint(fallState, predicateId, !targetMeansTrue);
         branchState = downgraded(branchState);
         fallState = downgraded(fallState);
         propagate(((BranchInstruction) instruction).getTarget(), branchState, inStates, worklist, inQueue);
@@ -1142,8 +1183,8 @@ public class IntraProceduralNullAnalyzer {
         if (source.valueId() != null) {
             String canonical = frame.canonicalValueId(source.valueId());
             NullState fact = frame.valueFacts.get(canonical);
-            return fact == null
-                    ? frame.valueFacts.getOrDefault(source.valueId(), NullState.UNKNOWN) : fact;
+            if (fact == null) fact = frame.valueFacts.get(source.valueId());
+            return fact == null ? source.state() : fact;
         }
         return NullState.UNKNOWN;
     }
@@ -1182,6 +1223,11 @@ public class IntraProceduralNullAnalyzer {
         FrameState copy = state.copy();
         copy.switchDefaultPath = true;
         return copy;
+    }
+
+    private FrameState withConstraint(FrameState state, String predicateId, boolean truthValue) {
+        if (predicateId != null) state.pathConstraints.add(new PathConstraint(predicateId, truthValue));
+        return state;
     }
 
     private void propagate(InstructionHandle target,
@@ -1628,7 +1674,8 @@ public class IntraProceduralNullAnalyzer {
                     frame.push(new StackSlot(res, null, retType.getSize(), resultId));
                 } else {
                     String nullCheckPredicate = Type.BOOLEAN.equals(retType)
-                            ? booleanPredicateId(callee, nullCheckArgument, consumedValues) : null;
+                            ? booleanPredicateId(callee, nullCheckArgument, consumedValues, frame)
+                            : null;
                     if (nullCheckPredicate != null) {
                         frame.push(new StackSlot(NullState.UNKNOWN, null, retType.getSize(), nullCheckPredicate));
                     } else {
@@ -1769,8 +1816,13 @@ public class IntraProceduralNullAnalyzer {
         if ("java.util.Objects".equals(owner)) {
             return switch (name) {
                 case "isNull", "nonNull" -> "(Ljava/lang/Object;)Z".equals(signature.getDescriptor());
+                case "equals", "deepEquals" -> "(Ljava/lang/Object;Ljava/lang/Object;)Z"
+                        .equals(signature.getDescriptor());
                 default -> false;
             };
+        }
+        if ("java.lang.String".equals(owner) && "equals".equals(name)) {
+            return "(Ljava/lang/Object;)Z".equals(signature.getDescriptor());
         }
         if ("java.util.Map".equals(owner) || "java.util.HashMap".equals(owner)
                 || "java.util.LinkedHashMap".equals(owner) || "java.util.TreeMap".equals(owner)) {
@@ -1803,8 +1855,11 @@ public class IntraProceduralNullAnalyzer {
 
     private String booleanPredicateId(MethodSignature signature,
                                       StackSlot argument,
-                                      List<StackSlot> consumedValues) {
+                                      List<StackSlot> consumedValues,
+                                      FrameState frame) {
         String nullPredicate = nullCheckPredicateId(signature, argument);
+        if (nullPredicate != null) return nullPredicate;
+        nullPredicate = equalsNullPredicateId(signature, consumedValues, frame);
         if (nullPredicate != null) return nullPredicate;
         MethodContext calleeCtx = callGraph == null ? null : callGraph.getMethodContext(signature);
         if (calleeCtx != null && !consumedValues.isEmpty()) {
@@ -1858,6 +1913,30 @@ public class IntraProceduralNullAnalyzer {
                     : "optionalget|" + receiver;
         }
         return fallbackId;
+    }
+
+    private String equalsNullPredicateId(MethodSignature signature,
+                                         List<StackSlot> consumedValues,
+                                         FrameState frame) {
+        String owner = signature.getClassName();
+        String name = signature.getMethodName();
+        boolean objectsEquals = "java.util.Objects".equals(owner)
+                && ("equals".equals(name) || "deepEquals".equals(name));
+        boolean stringEquals = "java.lang.String".equals(owner) && "equals".equals(name);
+        if (!objectsEquals && !stringEquals) return null;
+        if (objectsEquals && consumedValues.size() >= 2) {
+            for (int i = 0; i < 2; i++) {
+                if (!(sourceState(frame, consumedValues.get(i)) instanceof DefiniteNull)) continue;
+                String other = predicateSourceId(consumedValues.get(1 - i));
+                if (other != null) return NULL_CHECK_PREDICATE_PREFIX + "null|" + other;
+            }
+        }
+        if (stringEquals && consumedValues.size() >= 2
+                && sourceState(frame, consumedValues.get(1)) instanceof DefiniteNull) {
+            String receiver = predicateSourceId(consumedValues.get(0));
+            if (receiver != null) return NULL_CHECK_PREDICATE_PREFIX + "null|" + receiver;
+        }
+        return null;
     }
 
     private String nullCheckPredicateId(MethodSignature signature, StackSlot argument) {
@@ -2058,7 +2137,9 @@ public class IntraProceduralNullAnalyzer {
                     ? complex.depth()
                     : (targetState instanceof NullState.MaybeNull ? 1 : 0);
             String weakReason = null;
-            if (frame.isExceptionPath()) weakReason = "EXCEPTION_PATH";
+            if (!PathFeasibilityChecker.isFeasible(frame.pathConstraints)) {
+                weakReason = "INFEASIBLE_PATH";
+            } else if (frame.isExceptionPath()) weakReason = "EXCEPTION_PATH";
             else if (frame.isSwitchDefaultPath()) weakReason = "SWITCH_DEFAULT";
             else if (isInsideExplicitNullCatch(ctx, ih)) weakReason = "NULL_CATCH";
             else if (hasManyPrecedingNullTests(ctx, ih)) weakReason = "MANY_NULL_TESTS";

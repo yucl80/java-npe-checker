@@ -7,10 +7,9 @@
 
 ## 本轮进度
 
-- 已完成：T-01、T-02、T-03、T-04、T-05、T-06、T-07、T-08、T-09、T-11、T-12、T-13、T-17、T-18、T-19、T-20。
-- 部分落地：T-14（Map/Optional 布尔谓词精化）；T-15 未接入 SMT/Z3，但常量分支剪枝已覆盖轻量路径可行性目标。
-- 本轮新完成：T-10（JSpecify TYPE_USE type path + 泛型实参空值在参数/字段/返回值间传播，并应用于 List/Map/Optional get）。
-- 未完成：无完全未启动任务。
+- 已完成：T-01 ~ T-14、T-16 ~ T-20。
+- 已完成：T-01 ~ T-20。
+- 说明：T-15 采用轻量路径约束矛盾检查（常量分支剪枝、Map/Optional 谓词、equals(null,x) 归一化及 isNull/nonNull 冲突检测），未引入外部 SMT/Z3 依赖。
 - 验证：`mvn test` 全量通过；新增契约注解、初始化契约、注解推断、基准目录等回归用例。
 - 新增产物：`benchmark/npe-cases.tsv`、`benchmark/evaluate.ps1`、`--suggest-annotations` CLI 选项。
 
@@ -331,7 +330,7 @@
 
 ## 3. P2：中长期增强
 
-### [ ] T-14 SSA/布尔表达式路径精化
+### [x] T-14 SSA/布尔表达式路径精化
 
 - **优先级**：P2
 - **预估**：5–6 人日
